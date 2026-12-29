@@ -13,6 +13,39 @@ use serde_json::{json, Value};
 
 fn target_dir() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target") }
 
+struct BuildLock { path: PathBuf }
+
+impl Drop for BuildLock {
+    fn drop(&mut self) { let _ = std::fs::remove_file(&self.path); }
+}
+
+/// M6-3: serialize the nested `cargo build -p test-core-host` across test processes/threads.
+fn acquire_build_lock() -> BuildLock {
+    let dir = target_dir().join("tmp");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mock-core-host-build.lock");
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                use std::io::Write as _;
+                let _ = writeln!(f, "pid={}", std::process::id());
+                return BuildLock { path };
+            }
+            Err(_) => {
+                if let Ok(meta) = std::fs::metadata(&path) {
+                    if meta.modified().ok().and_then(|m| m.elapsed().ok()).map(|d| d > Duration::from_secs(600)).unwrap_or(false) {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for mock-core-host build lock {}", path.display());
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
 fn mock_exe() -> PathBuf {
     static EXE: OnceLock<PathBuf> = OnceLock::new();
     EXE.get_or_init(|| {
@@ -22,11 +55,18 @@ fn mock_exe() -> PathBuf {
         let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../test-core-host");
         let newest_source = [crate_dir.join("Cargo.toml"), crate_dir.join("src").join("main.rs"), crate_dir.join("src").join("bin").join("fake_mumu_manager.rs")]
             .iter().filter_map(|p| std::fs::metadata(p).ok()).filter_map(|m| m.modified().ok()).max();
-        let oldest_bin = [&exe, &fake].iter().filter_map(|p| std::fs::metadata(p).ok()).filter_map(|m| m.modified().ok()).min();
-        let stale = match (newest_source, oldest_bin) { (Some(s), Some(b)) => s > b, (Some(_), None) => true, _ => false };
-        if !exe.is_file() || !fake.is_file() || stale {
-            let status = std::process::Command::new("cargo").args(["build", "-p", "test-core-host"]).current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")).status().expect("cargo build test-core-host");
-            assert!(status.success(), "failed to build mock-core-host");
+        let needs_build = || {
+            let oldest_bin = [&exe, &fake].iter().filter_map(|p| std::fs::metadata(p).ok()).filter_map(|m| m.modified().ok()).min();
+            let stale = match (newest_source, oldest_bin) { (Some(s), Some(b)) => s > b, (Some(_), None) => true, _ => false };
+            !exe.is_file() || !fake.is_file() || stale
+        };
+        if needs_build() {
+            // Re-check after taking the lock: another test process may have just built them.
+            let _lock = acquire_build_lock();
+            if needs_build() {
+                let status = std::process::Command::new("cargo").args(["build", "-p", "test-core-host"]).current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")).status().expect("cargo build test-core-host");
+                assert!(status.success(), "failed to build mock-core-host");
+            }
         }
         std::env::set_var("MAA_CORE_HOST_EXE", &exe);
         exe.clone()
@@ -548,4 +588,45 @@ fn battle_plan_endpoint_wiring_and_capabilities() {
     let e = ro.post("/v1/battles/b_nope/plan", Scope::Execute, Some(&json!({ "plan": plan }))).unwrap();
     assert!(!e.ok);
     assert_eq!(e.error.unwrap().code, codes::FORBIDDEN);
+}
+
+#[test]
+fn battle_snapshot_timeline_route_error_enrichment_and_scopes() {
+    let env = TestEnv::new("normal", |c, _| { c.policy.allow_battle_manual = true; });
+    agentd::battle::start_actor(env.daemon.clone());
+    // Unknown battle timeline -> NOT_FOUND with battle_id enrichment.
+    let e = env.client.get("/v1/battles/b_nope/snapshots?expand=true&limit=10", Scope::Read).unwrap();
+    assert!(!e.ok);
+    let err = e.error.unwrap();
+    assert_eq!(err.code, codes::NOT_FOUND);
+    assert_eq!(err.details.unwrap()["battle_id"], json!("b_nope"));
+    // Handler-level battle errors carry battle_id + command_id.
+    let e = env.client.post("/v1/battles/b_nope/advance", Scope::Execute, Some(&json!({"budget_ms": 0, "command_id": "c1"}))).unwrap();
+    assert!(!e.ok);
+    let err = e.error.unwrap();
+    assert_eq!(err.code, codes::INVALID_PARAMS, "{err:?}");
+    let d = err.details.unwrap();
+    assert_eq!(d["battle_id"], json!("b_nope"));
+    assert_eq!(d["command_id"], json!("c1"));
+    // Read token cannot use any mutating battle endpoint.
+    let mut ro = env.client.clone();
+    ro.auth.execute = env.client.auth.read.clone();
+    for (path, body) in [
+        ("/v1/battles/b_nope/pause", json!({})),
+        ("/v1/battles/b_nope/end", json!({})),
+        ("/v1/battles/b_nope/advance", json!({"budget_ms": 100, "command_id": "c2"})),
+        ("/v1/battles/b_nope/actions", json!({"type": "deploy", "operator": "红", "tile": [6, 5], "direction": "right", "command_id": "c3"})),
+    ] {
+        let e = ro.post(path, Scope::Execute, Some(&body)).unwrap();
+        assert!(!e.ok, "{path}");
+        assert_eq!(e.error.unwrap().code, codes::FORBIDDEN, "{path}");
+    }
+    // Capabilities expose the M5 timeline + M6 calibration matrix without raw pixels.
+    let caps = env.client.get("/v1/capabilities", Scope::Read).unwrap();
+    assert_eq!(caps.data["battle"]["snapshot_timeline"]["sampling_ms"], json!(0));
+    assert_eq!(caps.data["battle"]["snapshot_kinds"], json!(["session", "manual", "event", "periodic", "action", "paused", "failure"]));
+    assert!(caps.data["battle"]["endpoints"].to_string().contains("/snapshots"));
+    assert!(caps.data["battle"]["errors"].to_string().contains("CALIBRATION_INVALID"));
+    assert_eq!(caps.data["battle"]["calibration_support"]["stage"], json!("1-7"));
+    assert!(!caps.data["battle"].to_string().contains("card_px"));
 }

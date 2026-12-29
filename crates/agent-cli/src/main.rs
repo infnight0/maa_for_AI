@@ -117,6 +117,15 @@ enum BattleCmd {
     End { id: Option<String> },
     /// 事件列表
     Events { id: Option<String>, #[arg(long, default_value_t = 0)] after_seq: u64 },
+    /// 快照时间线（M5）：默认摘要+Artifact 引用；--expand 展开完整快照
+    Snapshots {
+        id: Option<String>,
+        #[arg(long, default_value_t = 0)] after_seq: u64,
+        #[arg(long, default_value_t = 50)] limit: u32,
+        /// 过滤 kind：session/manual/event/periodic/action/paused/failure
+        #[arg(long)] kind: Option<String>,
+        #[arg(long)] expand: bool,
+    },
     /// 列出战斗会话
     List,
 }
@@ -590,6 +599,14 @@ fn battle_command(c: &AgentClient, cmd: &BattleCmd) -> Result<Value, ErrorBody> 
             let id = battle_id(&c, id.as_deref())?;
             let env = c.get(&format!("/v1/battles/{id}/events?after_seq={after_seq}"), Scope::Read)?;
             if !env.ok { return Err(env.error.unwrap_or_else(|| ErrorBody::new(codes::INTERNAL_ERROR, "battle events 失败"))); }
+            Ok(env.data)
+        }
+        BattleCmd::Snapshots { id, after_seq, limit, kind, expand } => {
+            let id = battle_id(&c, id.as_deref())?;
+            let mut path = format!("/v1/battles/{id}/snapshots?after_seq={after_seq}&limit={}&expand={expand}", (*limit).clamp(1, 200));
+            if let Some(k) = kind { path.push_str(&format!("&kind={}", urlencode(k))); }
+            let env = c.get(&path, Scope::Read)?;
+            if !env.ok { return Err(env.error.unwrap_or_else(|| ErrorBody::new(codes::INTERNAL_ERROR, "battle snapshots 失败"))); }
             Ok(env.data)
         }
     }

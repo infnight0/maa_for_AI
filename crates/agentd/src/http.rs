@@ -303,23 +303,49 @@ fn handle(daemon: &Arc<Daemon>, auth: &AuthConfig, req: &HttpRequest) -> HttpRes
             let after_seq = req.query.get("after_seq").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
             match daemon.store.battle_events(id, after_seq) {
                 Ok(events) => HttpResponse::ok(json!({ "battle_id": id, "after_seq": after_seq, "events": events })),
-                Err(e) => HttpResponse::err(e),
+                Err(e) => HttpResponse::err(enrich_battle_error(daemon, id, None, e)),
             }
         }
-        ("GET", p) if p.starts_with("/v1/battles/") && !p.ends_with('/') && !p.ends_with("/snapshot") && !p.ends_with("/advance") && !p.ends_with("/pause") && !p.ends_with("/actions") && !p.ends_with("/plan") && !p.ends_with("/end") && !p.ends_with("/acknowledge") => {
+        // M5-2 timeline: default returns small summaries + artifact refs; ?expand=true returns full snapshots.
+        ("GET", p) if p.starts_with("/v1/battles/") && p.ends_with("/snapshots") => {
+            let id = p.trim_start_matches("/v1/battles/").trim_end_matches("/snapshots").trim_end_matches('/');
+            let after_seq = req.query.get("after_seq").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            let limit = req.query.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(50).clamp(1, 200);
+            let kind = req.query.get("kind").map(|s| s.to_string()).filter(|s| !s.is_empty());
+            let expand = matches!(req.query.get("expand").map(|s| s.as_str()), Some("1") | Some("true") | Some("yes"));
+            match daemon.store.battle_row(id) {
+                Ok(Some(_)) => {}
+                Ok(None) => return HttpResponse::err(enrich_battle_error(daemon, id, None, ErrorBody::new(codes::NOT_FOUND, format!("战斗会话 {id} 不存在")))),
+                Err(e) => return HttpResponse::err(enrich_battle_error(daemon, id, None, e)),
+            }
+            match daemon.store.battle_snapshots_timeline(id, after_seq, limit, kind.as_deref()) {
+                Ok(snaps) => {
+                    let items: Vec<Value> = snaps.iter().map(|s| if expand { s.clone() } else { snapshot_summary(s) }).collect();
+                    let next_seq = items.last().and_then(|v| v.get("seq")).and_then(|v| v.as_u64());
+                    HttpResponse::ok(json!({
+                        "battle_id": id, "after_seq": after_seq, "count": items.len(), "limit": limit,
+                        "next_seq": next_seq, "expand": expand, "kind": kind, "items": items,
+                        "note": if expand { "完整快照（含 units/unresolved/coverage/capture_cost_ms）" } else { "摘要；Artifact 引用在 frame_artifact，按需加 expand=true 展开" },
+                    }))
+                }
+                Err(e) => HttpResponse::err(enrich_battle_error(daemon, id, None, e)),
+            }
+        }
+        ("GET", p) if p.starts_with("/v1/battles/") && !p.ends_with('/') && !p.ends_with("/snapshot") && !p.ends_with("/snapshots") && !p.ends_with("/advance") && !p.ends_with("/pause") && !p.ends_with("/actions") && !p.ends_with("/plan") && !p.ends_with("/end") && !p.ends_with("/acknowledge") => {
             let id = p.trim_start_matches("/v1/battles/");
             match daemon.store.battle_row(id) {
                 Ok(Some(v)) => HttpResponse::ok(v),
-                Ok(None) => HttpResponse::err(ErrorBody::new(codes::NOT_FOUND, format!("战斗会话 {id} 不存在"))),
-                Err(e) => HttpResponse::err(e),
+                Ok(None) => HttpResponse::err(enrich_battle_error(daemon, id, None, ErrorBody::new(codes::NOT_FOUND, format!("战斗会话 {id} 不存在")))),
+                Err(e) => HttpResponse::err(enrich_battle_error(daemon, id, None, e)),
             }
         }
         ("POST", p) if p.starts_with("/v1/battles/") && p.ends_with("/snapshot") => {
             if let Some(r) = need(2) { return r; }
             let id = p.trim_start_matches("/v1/battles/").trim_end_matches("/snapshot").trim_end_matches('/').to_string();
             let fresh = body_json.get("fresh").and_then(|v| v.as_bool()).unwrap_or(true);
-            match battle::call(daemon, |reply| BattleRequest::Snapshot { battle_id: id, fresh, reply }, Duration::from_secs(60)) {
-                Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(e),
+            let cid = body_json.get("command_id").and_then(|v| v.as_str()).map(|s| s.to_string());
+            match battle::call(daemon, |reply| BattleRequest::Snapshot { battle_id: id.clone(), fresh, reply }, Duration::from_secs(60)) {
+                Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(enrich_battle_error(daemon, &id, cid.as_deref(), e)),
             }
         }
         ("POST", p) if p.starts_with("/v1/battles/") && p.ends_with("/advance") => {
@@ -327,69 +353,72 @@ fn handle(daemon: &Arc<Daemon>, auth: &AuthConfig, req: &HttpRequest) -> HttpRes
             let id = p.trim_start_matches("/v1/battles/").trim_end_matches("/advance").trim_end_matches('/').to_string();
             let budget = body_json.get("budget_ms").and_then(|v| v.as_u64());
             let Some(budget_ms) = budget else {
-                return HttpResponse::err(ErrorBody::new(codes::INVALID_PARAMS, "advance 需要正整数 budget_ms"));
+                let cid = body_json.get("command_id").and_then(|v| v.as_str());
+                return HttpResponse::err(enrich_battle_error(daemon, &id, cid, ErrorBody::new(codes::INVALID_PARAMS, "advance 需要正整数 budget_ms")));
             };
             let Some(command_id) = body_json.get("command_id").and_then(|v| v.as_str()).map(|s| s.to_string()) else {
-                return HttpResponse::err(ErrorBody::new(codes::INVALID_PARAMS, "advance 需要 command_id（用于幂等）"));
+                return HttpResponse::err(enrich_battle_error(daemon, &id, None, ErrorBody::new(codes::INVALID_PARAMS, "advance 需要 command_id（用于幂等）")));
             };
             let timeout = Duration::from_millis(budget_ms.min(600_000) + 120_000);
-            match battle::call(daemon, |reply| BattleRequest::Advance { battle_id: id, budget_ms, command_id, reply }, timeout) {
-                Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(e),
+            match battle::call(daemon, |reply| BattleRequest::Advance { battle_id: id.clone(), budget_ms, command_id: command_id.clone(), reply }, timeout) {
+                Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(enrich_battle_error(daemon, &id, Some(&command_id), e)),
             }
         }
         ("POST", p) if p.starts_with("/v1/battles/") && p.ends_with("/pause") => {
             if let Some(r) = need(2) { return r; }
             let id = p.trim_start_matches("/v1/battles/").trim_end_matches("/pause").trim_end_matches('/').to_string();
-            match battle::call(daemon, |reply| BattleRequest::Pause { battle_id: id, reply }, Duration::from_secs(60)) {
-                Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(e),
+            let cid = body_json.get("command_id").and_then(|v| v.as_str()).map(|s| s.to_string());
+            match battle::call(daemon, |reply| BattleRequest::Pause { battle_id: id.clone(), reply }, Duration::from_secs(60)) {
+                Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(enrich_battle_error(daemon, &id, cid.as_deref(), e)),
             }
         }
         ("POST", p) if p.starts_with("/v1/battles/") && p.ends_with("/actions") => {
             if let Some(r) = need(2) { return r; }
             let id = p.trim_start_matches("/v1/battles/").trim_end_matches("/actions").trim_end_matches('/').to_string();
             let Some(command_id) = body_json.get("command_id").and_then(|v| v.as_str()).map(|s| s.to_string()) else {
-                return HttpResponse::err(ErrorBody::new(codes::INVALID_PARAMS, "动作需要 command_id（用于幂等）"));
+                return HttpResponse::err(enrich_battle_error(daemon, &id, None, ErrorBody::new(codes::INVALID_PARAMS, "动作需要 command_id（用于幂等）")));
             };
             let action = body_json.clone();
-            match battle::call(daemon, |reply| BattleRequest::Action { battle_id: id, action, command_id, reply }, Duration::from_secs(30)) {
-                Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(e),
+            match battle::call(daemon, |reply| BattleRequest::Action { battle_id: id.clone(), action, command_id: command_id.clone(), reply }, Duration::from_secs(30)) {
+                Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(enrich_battle_error(daemon, &id, Some(&command_id), e)),
             }
         }
         ("POST", p) if p.starts_with("/v1/battles/") && p.ends_with("/plan") => {
             if let Some(r) = need(2) { return r; }
             let id = p.trim_start_matches("/v1/battles/").trim_end_matches("/plan").trim_end_matches('/').to_string();
             if !body_json.is_object() {
-                return HttpResponse::err(ErrorBody::new(codes::INVALID_PARAMS, "plan 请求体必须是 JSON 对象：{\"plan\": {...}} 设置计划，{\"plan\": null} 或 {\"cancel\": true} 取消计划"));
+                return HttpResponse::err(enrich_battle_error(daemon, &id, None, ErrorBody::new(codes::INVALID_PARAMS, "plan 请求体必须是 JSON 对象：{\"plan\": {...}} 设置计划，{\"plan\": null} 或 {\"cancel\": true} 取消计划")));
             }
             let cancel = body_json.get("cancel").and_then(|v| v.as_bool()).unwrap_or(false);
             let plan_value = body_json.get("plan");
             let plan = if cancel {
                 if plan_value.map(|v| !v.is_null()).unwrap_or(false) {
-                    return HttpResponse::err(ErrorBody::new(codes::INVALID_PARAMS, "cancel=true 与 plan 不能同时提供"));
+                    return HttpResponse::err(enrich_battle_error(daemon, &id, None, ErrorBody::new(codes::INVALID_PARAMS, "cancel=true 与 plan 不能同时提供")));
                 }
                 None
             } else if let Some(pv) = plan_value {
                 if pv.is_null() { None } else { Some(pv.clone()) }
             } else {
-                return HttpResponse::err(ErrorBody::new(codes::INVALID_PARAMS, "plan 需要 \"plan\" 对象，或用 \"plan\": null / \"cancel\": true 取消"));
+                return HttpResponse::err(enrich_battle_error(daemon, &id, None, ErrorBody::new(codes::INVALID_PARAMS, "plan 需要 \"plan\" 对象，或用 \"plan\": null / \"cancel\": true 取消")));
             };
             let command_id = body_json.get("command_id").and_then(|v| v.as_str()).map(|s| s.to_string());
-            match battle::call(daemon, |reply| BattleRequest::SetPlan { battle_id: id, plan, command_id, reply }, Duration::from_secs(30)) {
-                Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(e),
+            match battle::call(daemon, |reply| BattleRequest::SetPlan { battle_id: id.clone(), plan, command_id: command_id.clone(), reply }, Duration::from_secs(30)) {
+                Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(enrich_battle_error(daemon, &id, command_id.as_deref(), e)),
             }
         }
         ("POST", p) if p.starts_with("/v1/battles/") && p.ends_with("/acknowledge") => {
             if let Some(r) = need(2) { return r; }
             let id = p.trim_start_matches("/v1/battles/").trim_end_matches("/acknowledge").trim_end_matches('/').to_string();
-            match battle::call(daemon, |reply| BattleRequest::Acknowledge { battle_id: id, reply }, Duration::from_secs(60)) {
-                Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(e),
+            match battle::call(daemon, |reply| BattleRequest::Acknowledge { battle_id: id.clone(), reply }, Duration::from_secs(60)) {
+                Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(enrich_battle_error(daemon, &id, None, e)),
             }
         }
         ("POST", p) if p.starts_with("/v1/battles/") && p.ends_with("/end") => {
             if let Some(r) = need(2) { return r; }
             let id = p.trim_start_matches("/v1/battles/").trim_end_matches("/end").trim_end_matches('/').to_string();
-            match battle::call(daemon, |reply| BattleRequest::End { battle_id: id, reply }, Duration::from_secs(60)) {
-                Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(e),
+            let cid = body_json.get("command_id").and_then(|v| v.as_str()).map(|s| s.to_string());
+            match battle::call(daemon, |reply| BattleRequest::End { battle_id: id.clone(), reply }, Duration::from_secs(60)) {
+                Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(enrich_battle_error(daemon, &id, cid.as_deref(), e)),
             }
         }
         _ => HttpResponse::err(ErrorBody::new(codes::NOT_FOUND, format!("未知接口 {method} {path}"))),
@@ -409,6 +438,52 @@ fn create_job(daemon: &Daemon, workflow: &str, params: Value, idem_key: Option<S
             .hint("换一个 idempotency_key，或使用相同参数重试以取回原任务")
             .details(json!({"existing_job_id": view.job_id, "existing_workflow": view.workflow, "existing_status": view.status.as_str()}))),
     }
+}
+
+/// M5-2 timeline summary: small per-snapshot view with artifact reference; expand=true returns
+/// the full battle_snapshot.v1 document.
+fn snapshot_summary(v: &Value) -> Value {
+    let field_val = |k: &str| -> Value {
+        v.get(k).map(|f| json!({
+            "status": f.get("status").cloned().unwrap_or(json!("unresolved")),
+            "value": f.get("value").cloned().unwrap_or(Value::Null),
+            "reason": f.get("reason").cloned().unwrap_or(Value::Null),
+        })).unwrap_or(Value::Null)
+    };
+    json!({
+        "snapshot_id": v.get("snapshot_id"), "seq": v.get("seq"), "captured_at": v.get("captured_at"),
+        "kind": v.get("kind").cloned().unwrap_or(json!("event")), "mode": v.get("mode"), "pause_verified": v.get("pause_verified"),
+        "dp": field_val("dp"), "kills": field_val("kills"), "speed": field_val("speed"), "life_points": field_val("life_points"),
+        "coverage": v.get("coverage"), "capture_cost_ms": v.get("capture_cost_ms"),
+        "frame_id": v.get("frame_id"), "frame_artifact": v.get("frame_artifact"), "calibration": v.get("calibration"),
+        "unresolved": v.get("unresolved"), "units_status": v.pointer("/units/status").cloned().unwrap_or(json!("null")),
+    })
+}
+
+/// M6-2: every battle error carries the session/command and last snapshot references (merged
+/// into existing details, never dropping handler-specific context).
+pub fn enrich_battle_error(daemon: &Daemon, battle_id: &str, command_id: Option<&str>, mut e: ErrorBody) -> ErrorBody {
+    let row = if battle_id.is_empty() { None } else { daemon.store.battle_row(battle_id).ok().flatten() };
+    let mut details = e.details.clone().unwrap_or_else(|| json!({}));
+    if let Some(obj) = details.as_object_mut() {
+        if !battle_id.is_empty() { obj.entry("battle_id".to_string()).or_insert_with(|| json!(battle_id)); }
+        if let Some(cid) = command_id { obj.entry("command_id".to_string()).or_insert_with(|| json!(cid)); }
+        if let Some(row) = &row {
+            if let Some(st) = row.get("state") { obj.entry("state".to_string()).or_insert_with(|| st.clone()); }
+            if let Some(s) = row.get("snapshot") {
+                if let Some(sid) = s.get("snapshot_id") { obj.entry("last_snapshot_id".to_string()).or_insert_with(|| sid.clone()); }
+                if let Some(art) = s.get("frame_artifact") {
+                    obj.entry("last_frame_artifact".to_string()).or_insert_with(|| art.clone());
+                    if let Some(a) = art.as_str() {
+                        if !a.is_empty() && !e.evidence.iter().any(|x| x.reference == a) {
+                            e = e.evidence(agent_protocol::error::Evidence::new("screenshot", a));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    e.details(details)
 }
 
 pub fn build_status(daemon: &Daemon) -> Value {
@@ -488,18 +563,47 @@ pub fn build_capabilities(daemon: &Daemon) -> Value {
             "enabled": daemon.config.policy.allow_battle_manual,
             "max_advance_ms": daemon.config.policy.max_advance_ms,
             "snapshot_schema": agent_protocol::battle::SNAPSHOT_SCHEMA,
+            "snapshot_kinds": agent_protocol::battle::SNAPSHOT_KINDS,
+            "snapshot_timeline": {
+                "endpoint": "GET /v1/battles/{id}/snapshots?after_seq=0&limit=50&kind=periodic&expand=false",
+                "default": "summary + frame_artifact reference; expand=true returns full battle_snapshot.v1",
+                "sampling_ms": daemon.config.battle.sampling_ms,
+                "sampling_margin_ms": daemon.config.battle.sampling_margin_ms,
+                "max_periodic_snapshots": daemon.config.battle.max_periodic_snapshots,
+                "gap_event": "sampling_gap",
+            },
+            "observability": {
+                "session_stats": ["ocr_samples", "ocr_unknown_samples", "ocr_unknown_rate", "unknown_by_field", "periodic_snapshots", "sampling_gaps", "action_failures", "advances", "advance_wall_ms_total", "pause_confirm_ms_total", "last_sample_cost_ms", "last_sampling_gap"],
+                "advance_report": ["wall_ms", "pause_confirm_ms", "sampling_ms", "observability", "plan"],
+            },
+            "unit_fields": {
+                "operators_position_hp_skill_redeploy": "unresolved",
+                "enemy_positions_hp_tracking": "unresolved",
+                "reason": "text OCR/calibration has no such fields (M5-3/M5-4 spikes); plan precheck rejects them",
+            },
             "endpoints": [
                 "POST /v1/battles", "GET /v1/battles", "GET /v1/battles/{id}",
                 "POST /v1/battles/{id}/snapshot", "POST /v1/battles/{id}/advance",
                 "POST /v1/battles/{id}/pause", "POST /v1/battles/{id}/actions",
                 "POST /v1/battles/{id}/plan",
                 "POST /v1/battles/{id}/acknowledge", "POST /v1/battles/{id}/end",
-                "GET /v1/battles/{id}/events"
+                "GET /v1/battles/{id}/events", "GET /v1/battles/{id}/snapshots"
             ],
             "semantic_actions": if daemon.config.battle.deploy_profile.is_some() { json!(["deploy"]) } else { json!([]) },
             "deploy_profile": daemon.config.battle.deploy_profile.as_ref().map(|p| json!({
-                "stage": p.stage, "operator": p.operator, "tile": p.tile, "direction": p.direction
+                "stage": p.stage, "operator": p.operator, "tile": p.tile, "direction": p.direction,
+                "profile_id": p.profile_id, "profile_version": p.profile_version,
+                "calibration": p.calibration, "formation": p.formation,
+                "card_count": p.card_count, "card_index": p.card_index,
             })),
+            "calibration_support": {
+                "screen": [1280, 720],
+                "calibration": "battle-calibration.v1-1280x720",
+                "stage": "1-7", "formation": "第二编队", "card_count": 12, "card_index": 0,
+                "operator": "红", "tile": [6, 5], "direction": "right", "min_dp": 7,
+                "mismatch_error": "CALIBRATION_INVALID",
+                "note": "profile fields are validated at attach and before every semantic action; missing/mismatched values are rejected",
+            },
             "plan": {
                 "endpoint": "POST /v1/battles/{id}/plan",
                 "set_example": { "plan": { "schema": "battle-plan.v1", "rules": [] }, "command_id": "optional-idempotency-key" },
@@ -521,9 +625,9 @@ pub fn build_capabilities(daemon: &Daemon) -> Value {
                 "BATTLE_SESSION_ACTIVE", "BATTLE_NOT_PAUSED", "PAUSE_UNAVAILABLE", "PAUSE_UNCONFIRMED",
                 "ADVANCE_REQUIRED", "ADVANCE_TOO_LONG", "CONTROL_BUSY", "OBSERVATION_LOST",
                 "ACTION_NOT_VERIFIED", "TRIGGER_TIMEOUT", "BATTLE_ALREADY_ENDED", "PRECONDITION_FAILED",
-                "PLAN_REJECTED", "CAPABILITY_UNAVAILABLE"
+                "PLAN_REJECTED", "CAPABILITY_UNAVAILABLE", "CALIBRATION_INVALID"
             ],
-            "note": "低层截图/点击/滑动只在 agentd/core-host 内部使用；AI 只提交语义动作（operator/tile/direction）与 battle-plan.v1 规则。动作在 advance 窗口内执行并逐步验证；M4 规则只在显式 advance 窗口内求值，连续自动模式未启用"
+            "note": "低层截图/点击/滑动只在 agentd/core-host 内部使用；AI 只提交语义动作（operator/tile/direction）与 battle-plan.v1 规则。动作在 advance 窗口内执行并逐步验证；规则只在显式 advance 窗口内求值，连续自动模式未启用。M5 周期快照默认关闭（sampling_ms=0），时间线默认只返回摘要；干员/敌人位置、血量、技能与再部署字段为 unresolved"
         },
         "knowledge": daemon.knowledge.status(),
     })

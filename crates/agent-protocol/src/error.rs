@@ -51,6 +51,8 @@ pub mod codes {
     pub const PRECONDITION_FAILED: &str = "PRECONDITION_FAILED";
     /// battle-plan.v1 rejected at schema/precheck time (M4); no plan state was changed.
     pub const PLAN_REJECTED: &str = "PLAN_REJECTED";
+    /// M6-5 deploy profile / screen calibration does not match the supported matrix.
+    pub const CALIBRATION_INVALID: &str = "CALIBRATION_INVALID";
     pub const OBSERVATION_UNKNOWN: &str = "OBSERVATION_UNKNOWN";
 }
 

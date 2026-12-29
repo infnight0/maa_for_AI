@@ -1,11 +1,11 @@
 # P2 手动战斗实现规划
 
-日期：2026-12-29（M0–M4 之后的修订版）  
-状态：M0–M4 已实现并完成 1-7 实机验证（M4-5 连续自动模式未实现且未启用）；M5–M6 尚未实现。实现基线为提交 `2e8ec6d` + 本轮 M4 改动，M0–M3 过程与证据见 [p2-spike.md](p2-spike.md)，M4 过程与证据见 [p2-m4-record.md](p2-m4-record.md)。本文只把已完成内容作为约束，并详细规划剩余任务。
+日期：2026-12-29（M0–M6 之后的修订版）  
+状态：M0–M6 已实现并完成 1-7 实机验证/受控故障演练（M4-5 连续自动模式未实现且未启用；干员/敌人位置、血量、技能、再部署字段缺 CV 能力保持 unresolved）。实现基线为提交 `2e8ec6d` + M4/M5/M6 改动，M0–M3 过程与证据见 [p2-spike.md](p2-spike.md)，M4 见 [p2-m4-record.md](p2-m4-record.md)，M5/M6 见 [p2-m5-m6-record.md](p2-m5-m6-record.md)。本文只把已完成内容作为约束，并列出仍需后续迭代的项。
 
 ## 0. 当前状态
 
-已经完成（M0–M4）：
+已经完成（M0–M6）：
 
 - 状态机与安全边界：初始 `Paused` 必须来自真实暂停帧；手动动作只排队，必须由显式 `advance(budget_ms)` 执行；命令 ID 幂等；`Ended` 为终态。
 - 输入与观察：core-host 提供截图、点击（`AsstAsyncClick`，失败回退 `adb input tap`）和滑动（`adb shell input swipe`）；常驻 OCR 助手把单帧识别从 7–9 秒降到约 0.4–0.7 秒；`battle-vision` 支持暂停/运行/结算/未知分类和费用、击杀、速度、生命值等字段的读取，读不到即未知。
@@ -14,12 +14,15 @@
 - 基线测试：本轮完整重跑 **71 passed / 0 failed**（`cargo test --workspace -- --test-threads=1`）；release 构建通过，`live-bin/` 与 release 产物一致。
 - **M4（规则计划与显式窗口内求值）**：`POST /v1/battles/{id}/plan`（CLI `battle plan / clear-plan`）仅在已确认暂停时可设置/替换/取消计划，保存 `plan_version`、规范化 JSON 的 SHA-256 与 `plan_set/plan_rejected/plan_cleared` 事件；预检逐规则输出 `supported/reasons`，不可观测条件（`wave_gte`、`unit_*`）与未标定动作（`skill/retreat/set_speed`）返回 `CAPABILITY_UNAVAILABLE`，schema/引用错误返回 `PLAN_REJECTED`，失败不改版本。规则只在显式 `advance` 窗口内按最新帧求值（三值逻辑、未知不触发、非 Running 帧不派发），一次最多一个动作在途；`active_ms` 只累计窗口内未暂停活动时间并在暂停确认前冻结；`max_fires` 默认 1、`once=true` 等价 1，`deadline_ms/cooldown_ms/required` 均基于 `active_ms`。规则触发的 `deploy` 复用 M3 拖拽/确认链，并在发送输入前复核 `min_dp`；动作失败或 required 超时先停止后续规则并请求/确认暂停，再进入 `needs_attention`（`ACTION_NOT_VERIFIED`/`TRIGGER_TIMEOUT`），不自动重试。连续自动模式（M4-5）未实现、`AutoRunning` 未启用。fake BattleIo/vision 覆盖 12 个场景；真机 1-7 验证一次 `dp_gte=40` 规则触发单个 `红/[6,5]/right` 部署并确认耗尽后不重复触发。
 - M4 后测试基线：`cargo test --workspace -- --test-threads=1` 为 **95 passed / 0 failed**（新增 battle-runtime 11、agentd fake IO 12、HTTP 路由 1）；`cargo build --release` 通过，`live-bin/` 四个可执行文件已更新为本轮 release 产物。
+- **M5（周期快照与时间线）**：`battle.sampling_ms` 默认 0=关闭，开启后在 `advance` 窗口内周期采样（实测 1-7/真实 OCR 稳定帧约 1.2–1.4s/帧，2s 周期可用；首帧含 OCR 冷启动约 8s，因此默认不开启）；预算安全边际 `sampling_margin_ms` 不足时跳过并记录 `sampling_gap`，deadline/暂停永远优先。快照新增 `kind`（session/manual/event/periodic/action/paused/failure）、`coverage`、`capture_cost_ms`，`GET /v1/battles/{id}/snapshots`（CLI `battle snapshots`）默认摘要+Artifact 引用、`expand=true` 展开；periodic 按 `max_periodic_snapshots` 只裁剪最旧行，非 periodic 与失败证据保留。M5-3/M5-4 spike 结论：文本 OCR 读不到干员/敌人的位置、血量、技能、再部署/轨迹字段，全部保持 `units.status=unresolved`，计划预检继续拒绝相关条件。真机单次推进保存 2 条 periodic 快照并按时间线取回。
+- **M6（稳健性/MCP/上线收口）**：真机完成“推进中杀守护进程→重启→会话 interrupted、无自动恢复/补发、证据保留、租约释放后普通 Job 成功”和“推进中杀 core-host→advance 返回 PAUSE_UNCONFIRMED、end 可见报告最终暂停未确认并释放租约、下一 Job 重新拉起 core-host 成功”；并发提前暂停/并发拒绝、pause_unconfirmed 边界、命令幂等与令牌作用域由 fake/HTTP 集成测试覆盖；嵌套 mock-core-host 构建用文件锁跨进程串行化，`cargo test --workspace` 默认并行通过；`maa-mcp` 新增 8 个薄战斗工具（无像素/原始输入、显式 advance、默认关闭策略不变）并完成 live stdio 冒烟；部署 profile 版本化并逐项校验（`CALIBRATION_INVALID`）；会话 `stats` 与 advance `observability` 记录 OCR 未知率/采样缺口/动作失败/推进与暂停确认时延，战斗错误统一带会话/命令/最后快照引用。详见 [p2-m5-m6-record.md](p2-m5-m6-record.md)。
+- M6 后测试基线：`cargo test --workspace`（默认并行）**103 passed / 0 failed**；`cargo build --release` 通过；`live-bin/` 四个可执行文件已更新。手动模式仍默认关闭（`policy.allow_battle_manual=false`）。
 
-尚未实现（M5–M6）：
+明确未做/遗留：
 
-- M5：运行中周期快照、干员/敌人的位置、血量、技能和再部署信息；当前 `snapshot.units` 为 `null`。
-- M6：完整故障注入和真机崩溃演练、MCP 战斗工具、测试稳定性、标定校验与上线收口。
 - M4-5：连续自动模式（显式策略开关、连续推进与恢复）未实现，默认关闭。
+- M5-3/M5-4：干员位置/血量比例/技能状态/再部署倒计时、敌人位置/血量/跨帧轨迹均未识别（文本 OCR 无文本锚点，需要新 CV 组件与真实帧夹具精度验证），继续为 unresolved；敌方精确血量不承诺。
+- 支持矩阵仍只有 1280×720、1-7、第二编队 12 卡、红为卡序 0、1X；其他关卡/分辨率/编队明确返回 `CALIBRATION_INVALID`，不是通用解。
 
 当前范围仍严格限制为：Windows + MuMu、1280×720、1-7、第二编队（12 张卡片时“红”在首位）、1X、固定标定 `card_px=[65,650]`、`tile_px=[850,500]`、`direction_px=[990,500]`。任何不匹配都应拒绝，不能回退为猜测或通用点击。
 
@@ -91,6 +94,8 @@ DeviceLease ←──── 普通 Job worker（Job 与战斗会话互斥）
 
 **M5-5 测试与出口。** fake 时钟下验证周期采样不会推迟暂停、预算耗尽优先于采样、未知字段不补旧值；识别夹具覆盖目标字段的正例/反例；在真实 1-7 单次推进中至少保存一组周期快照并成功按时间线取回。M5 各字段可分批交付，未完成的字段保持未知。
 
+> **M5 实现状态（2026-12-29 晚）**：M5-1/M5-2 已实现并用真机验证（会话 `b_8b442ee1ef1b4e93be50e0c790a6a7bd`，advance 8000 保存 2 条 periodic 快照，时间线摘要正常）；M5-3/M5-4 完成可行性结论：文本 OCR 无法读取目标字段，全部保持 unresolved；M5-5 的 fake 测试覆盖预算优先级、sampling_gap、未知不补旧值与时间线/裁剪。
+
 ### M6：稳健性、MCP 与上线收口
 
 **M6-1 真实故障恢复。** 补做真机“推进中杀守护进程/杀 core-host → 重启 → 查询会话”演练：不自动恢复、不自动重发动作；租约释放后普通 Job 才可取任务，活动会话标记 `interrupted`/`needs_review`，证据保留。已有一个历史 interrupted 会话可作为数据点，但不能代替受控演练。
@@ -107,9 +112,11 @@ DeviceLease ←──── 普通 Job worker（Job 与战斗会话互斥）
 
 **M6 出口**：在上述故障注入、并发、真机中断、MCP 冒烟和标定拒绝场景通过前，不把战斗能力标记为可用于日常；手动模式仍保持默认关闭。
 
+> **M6 实现状态（2026-12-29 晚）**：M6-1 真机完成杀守护进程与杀 core-host 两次受控演练；M6-2 并发/异常/幂等/令牌作用域 fake+HTTP 测试通过；M6-3 嵌套 mock 构建加文件锁，`cargo test --workspace` 默认并行通过；M6-4 8 个 MCP 薄工具上线并完成 live stdio 冒烟；M6-5 版本化 profile 校验与 `CALIBRATION_INVALID` 拒绝；M6-6 会话 stats/advance observability/错误引用富化与 README/记录更新。手动模式仍默认关闭，未标记为日常可用。
+
 ## 4. 测试与验收基线
 
-当前已经通过的基线：`cargo test --workspace -- --test-threads=1` 为 95 passed；`cargo build --release` 通过；`live-bin/` 四个可执行文件与当前 release 一致。`p2-spike.md` 记录 M0–M3 的真实闭环与失败路径，`p2-m4-record.md` 记录 M4 的实现、fake IO 测试与 1-7 实机验证。
+当前已经通过的基线：`cargo test --workspace`（默认并行）为 103 passed；`cargo build --release` 通过；`live-bin/` 四个可执行文件与当前 release 一致。`p2-spike.md` 记录 M0–M3 的真实闭环与失败路径，`p2-m4-record.md` 记录 M4 的实现、fake IO 测试与 1-7 实机验证，`p2-m5-m6-record.md` 记录 M5/M6 实现、fake/HTTP 测试与真机周期采样/故障演练/MCP 冒烟证据。
 
 后续每次改动至少补齐：
 
@@ -123,12 +130,13 @@ DeviceLease ←──── 普通 Job worker（Job 与战斗会话互斥）
 1. ~~M4-1/M4-2：计划生命周期与真实能力门控~~（已完成）。
 2. ~~M4-3/M4-4：显式 `advance` 窗口内求值并执行 `deploy`，fake 失败分支 + 133/1-7 真实规则部署~~（已完成）。
 3. M4-5 连续模式继续保持不启用；若要做，只在显式策略开关下另行验证。
-4. M5-1/M5-2 先做周期采样和时间线，M5-3/M5-4 各做独立的识别 spike，未过关的字段继续为未知。
-5. M6-3 测试稳定性可提前做；M6-4 MCP 在战斗语义稳定后接入；M6-1 真机故障演练放到上线前。
+4. ~~M5-1/M5-2：周期采样和时间线；M5-3/M5-4 独立识别 spike~~（已完成/结论为需 CV，字段保持未知）。
+5. ~~M6-3 测试稳定性；M6-4 MCP 接入；M6-1 真机故障演练；M6-5 版本化标定校验；M6-6 观测与文档~~（已完成）。
+6. 后续若继续：独立的 M4-5 连续自动模式（单独策略开关/审计），以及基于 MaaFramework 自定义识别器或独立 CV 模块的干员/敌人字段识别（先做真实帧夹具 spike 与精度证据）。
 
 ## 6. 仍需用测量决定的点
 
 - **规则节拍**：当前一轮截图+OCR+验证的耗时决定了 `dp_gte`/`kills_gte` 的触发精度和 `advance` 预算。M4 实测（1-7、1280×720、真实 OCR）：`advance(9000)` 含一次规则触发的部署 `wall_ms=11333`，其中 `active_ms` 从触发记录 102ms 到部署验证完成 9615ms（约 9.5s，含两次拖拽、方向界面确认与落点/费用验证），`pause_verified=true`；`advance(1500)` 空窗口 `wall_ms=3110`。因此依赖 `dp_gte/kills_gte` 的规则至少需要覆盖一次采样+一次动作的预算（当前建议 `advance` 7000–9000ms、`deadline_ms` 不小于 12000，按实测调整）。
-- **默认周期**：M5 的默认快照周期必须在守护进程、真实 OCR 和存储同时运行下测出，不沿用文字里的 2 秒假设。
+- **默认周期**：M5 实测（1-7、真实 OCR、守护进程同跑）：稳定帧完整快照（截图+OCR+落盘）约 1191–1379ms，周期 2 秒可行；首帧含 OCR 冷启动约 8006ms，冷启动后 `last_sample_cost_ms` 会回落到 ~1.3s。代码默认 `sampling_ms=0`（关闭），由使用者按测量结果显式开启（示例配置 2000ms + margin 300ms）。
 - **自动模式阈值**：允许哪些条件进入连续模式、单次推进的最大动作数、连续失败如何升级；M4 前只实现显式窗口求值。
 - **M5 字段清单**：干员血量、技能状态、再部署、敌人位置/血量分别需要多少标定和识别投入；按 spike 结果决定，不把“全部可读”作为前置条件。

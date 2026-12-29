@@ -9,14 +9,14 @@
 //! - If the caller disappears the actor still reaches the automatic pause; responses are best effort.
 //! - Any failed verification stops further input, requests pause and reports evidence.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_protocol::battle::{BattleAction, BattleField, BattleSnapshot, SNAPSHOT_SCHEMA};
-use agent_protocol::config::DeployProfile;
+use agent_protocol::config::{DaemonConfig, DeployProfile};
 use agent_protocol::error::{codes, ErrorBody, Evidence};
 use agent_protocol::util::{canonical_json, new_id, now_rfc3339, sha256_hex};
 use battle_runtime::{BattleState, ControlSession, Trigger};
@@ -117,6 +117,64 @@ struct ActiveBattle {
     last_advance: Option<Value>,
     last_action: Option<Value>,
     snapshot_seq: u64,
+    /// M6-6 observability: sampling/OCR/advance/action counters persisted in the session view.
+    stats: BattleStats,
+}
+
+/// M6-6 observability counters. Kept small and serializable into the session view; rates are
+/// computed on read so they are never stale.
+#[derive(Debug, Clone, Default)]
+struct BattleStats {
+    samples_total: u64,
+    samples_unknown: u64,
+    unknown_by_field: BTreeMap<String, u64>,
+    periodic_snapshots: u64,
+    sampling_gaps: u64,
+    action_failures: u64,
+    advances: u64,
+    advance_wall_ms_total: u64,
+    pause_confirm_ms_total: u64,
+    last_sample_cost_ms: u64,
+    last_sampling_gap: Option<Value>,
+}
+
+impl BattleStats {
+    /// Count one OCR snapshot. "Unknown" means at least one of the four tracked text fields
+    /// (dp, kills, speed, life_points) was unresolved on this frame. game_time is excluded
+    /// because the battle UI never displays a game clock.
+    fn record_snapshot(&mut self, snap: &BattleSnapshot, vr: &VisionResult) {
+        self.samples_total += 1;
+        self.last_sample_cost_ms = snap.capture_cost_ms;
+        let mut any_unknown = false;
+        for (name, f) in [("dp", &vr.dp), ("kills", &vr.kills), ("speed", &vr.speed), ("life_points", &vr.life_points)] {
+            if !f.is_resolved() {
+                *self.unknown_by_field.entry(name.to_string()).or_insert(0) += 1;
+                any_unknown = true;
+            }
+        }
+        if any_unknown { self.samples_unknown += 1; }
+        if snap.kind == "periodic" { self.periodic_snapshots += 1; }
+    }
+
+    fn to_json(&self) -> Value {
+        let rate = if self.samples_total == 0 { 0.0 } else {
+            (self.samples_unknown as f64 / self.samples_total as f64 * 10000.0).round() / 10000.0
+        };
+        json!({
+            "ocr_samples": self.samples_total,
+            "ocr_unknown_samples": self.samples_unknown,
+            "ocr_unknown_rate": rate,
+            "unknown_by_field": self.unknown_by_field,
+            "periodic_snapshots": self.periodic_snapshots,
+            "sampling_gaps": self.sampling_gaps,
+            "action_failures": self.action_failures,
+            "advances": self.advances,
+            "advance_wall_ms_total": self.advance_wall_ms_total,
+            "pause_confirm_ms_total": self.pause_confirm_ms_total,
+            "last_sample_cost_ms": self.last_sample_cost_ms,
+            "last_sampling_gap": self.last_sampling_gap,
+        })
+    }
 }
 
 /// Start the actor thread and store its sender in the daemon. Must be called once in run().
@@ -211,6 +269,7 @@ fn session_view(ab: &ActiveBattle, active: bool) -> Value {
         "last_action": ab.last_action,
         "snapshot": ab.snapshot,
         "plan": ab.plan.as_ref().map(|p| p.summary()),
+        "stats": ab.stats.to_json(),
         "pending_action_count": ab.pending_actions.len(),
         "queued_actions": ab.pending_actions.iter().map(QueuedAction::to_json).collect::<Vec<_>>(),
         "error": ab.error,
@@ -276,9 +335,49 @@ fn convert_ocr(o: &reader::OcrOutput) -> BattleOcr {
     }
 }
 
+/// M5-3/M5-4 feasibility result: the current text/OCR vision has no reliable operator position,
+/// HP ratio, skill state, redeploy timer, enemy position or enemy HP fields, so they are
+/// reported as unresolved with explicit reasons on every snapshot (never guessed/stale).
+fn unresolved_units_json() -> Value {
+    json!({
+        "status": "unresolved",
+        "operators": {
+            "status": "unresolved",
+            "reason": "text_ocr_has_no_operator_position_hp_skill_redeploy_fields",
+            "items": [],
+            "fields": {
+                "position": { "status": "unresolved", "reason": "requires_counter_or_template_cv" },
+                "hp_ratio": { "status": "unresolved", "reason": "hp_bar_is_graphical_no_text_anchor" },
+                "skill_state": { "status": "unresolved", "reason": "skill_icon_is_graphical_no_text_anchor" },
+                "redeploy_ms": { "status": "unresolved", "reason": "not_displayed_as_calibrated_text" }
+            }
+        },
+        "enemies": {
+            "status": "unresolved",
+            "reason": "enemy_positions_and_hp_need_new_cv_not_text_ocr",
+            "items": [],
+            "fields": {
+                "positions": { "status": "unresolved", "reason": "requires_cv_component" },
+                "hp_ratio": { "status": "unresolved", "reason": "requires_cv_component" },
+                "tracking_id": { "status": "unresolved", "reason": "not_attempted_until_precision_evidence" }
+            }
+        },
+        "note": "M5-3/M5-4 spikes: current 1280x720 text OCR/calibration cannot read these fields; they stay unknown and are rejected by plan precheck."
+    })
+}
+
+/// M5-2 per-frame coverage of tracked text fields (dp, kills, speed, life_points). game_time is
+/// excluded because the battle UI never displays a game clock.
+fn snapshot_coverage(vr: &VisionResult) -> f64 {
+    let tracked = [&vr.dp, &vr.kills, &vr.speed, &vr.life_points];
+    let resolved = tracked.iter().filter(|f| f.is_resolved()).count();
+    (resolved as f64 / tracked.len() as f64 * 100.0).round() / 100.0
+}
+
 /// Capture one fresh frame, persist the PNG artifact + OCR JSON evidence, run battle vision and
 /// build a battle_snapshot.v1. Nothing is filled from older frames.
-fn capture_snapshot(daemon: &Daemon, io: &dyn BattleIo, battle_id: &str, seq: u64, source: &str) -> Result<(BattleSnapshot, BattleOcr, VisionResult), ErrorBody> {
+fn capture_snapshot(daemon: &Daemon, io: &dyn BattleIo, battle_id: &str, seq: u64, source: &str, kind: &str) -> Result<(BattleSnapshot, BattleOcr, VisionResult), ErrorBody> {
+    let sample_t0 = Instant::now();
     let cap = io.capture_png()?;
     let art = daemon.save_png(battle_id, &cap.frame_id, &cap.bytes)?;
     let path = daemon.home.join("artifacts").join(battle_id).join(format!("{}.png", cap.frame_id));
@@ -290,12 +389,14 @@ fn capture_snapshot(daemon: &Daemon, io: &dyn BattleIo, battle_id: &str, seq: u6
     let ocr_value = json!({ "frame_id": cap.frame_id, "width": ocr.width, "height": ocr.height, "lines": ocr.lines, "crops": ocr.crops });
     let _ = daemon.save_json_artifact(battle_id, "battle_ocr", &format!("{}-ocr", cap.frame_id), &ocr_value);
     let vr = battle_vision::read(&ocr, &cal);
+    let capture_cost_ms = sample_t0.elapsed().as_millis() as u64;
     let snapshot = BattleSnapshot {
         schema: SNAPSHOT_SCHEMA.into(),
         battle_id: battle_id.to_string(),
         snapshot_id: new_id("bs"),
         seq,
         captured_at: cap.captured_at,
+        kind: kind.to_string(),
         frame_id: Some(cap.frame_id),
         frame_artifact: Some(art.reference),
         calibration: vr.calibration.clone(),
@@ -307,11 +408,18 @@ fn capture_snapshot(daemon: &Daemon, io: &dyn BattleIo, battle_id: &str, seq: u6
         game_time: field_of(&vr.game_time, "none"),
         speed: field_of(&vr.speed, "windows_ocr:speed_region"),
         life_points: field_of(&vr.life_points, "windows_ocr:life_region"),
-        units: Value::Null,
+        units: unresolved_units_json(),
         unresolved: vr.unresolved.clone(),
+        coverage: snapshot_coverage(&vr),
+        capture_cost_ms,
         source: source.to_string(),
     };
     daemon.store.battle_snapshot_insert(battle_id, &snapshot.snapshot_id, seq, &snapshot.captured_at, &serde_json::to_value(&snapshot).unwrap_or(Value::Null))?;
+    if kind == "periodic" {
+        if let Err(e) = daemon.store.battle_snapshot_trim(battle_id, daemon.config.battle.max_periodic_snapshots) {
+            eprintln!("[battle] snapshot trim failed: {}", e.message);
+        }
+    }
     Ok((snapshot, ocr, vr))
 }
 
@@ -322,15 +430,17 @@ fn field_of(r: &battle_vision::FieldReading, method: &str) -> BattleField {
     }
 }
 
-fn observe_frame(daemon: &Daemon, ab: &mut ActiveBattle, source: &str) -> Result<(BattleSnapshot, BattleOcr, VisionResult), ErrorBody> {
+fn observe_frame(daemon: &Daemon, ab: &mut ActiveBattle, kind: &str) -> Result<(BattleSnapshot, BattleOcr, VisionResult), ErrorBody> {
     let seq = ab.snapshot_seq + 1;
-    let (snap, ocr, vr) = capture_snapshot(daemon, ab.io.as_ref(), &ab.battle_id, seq, source)?;
+    let (snap, ocr, vr) = capture_snapshot(daemon, ab.io.as_ref(), &ab.battle_id, seq, "fresh", kind)?;
     ab.snapshot_seq = seq;
     ab.snapshot = Some(snap.clone());
+    ab.stats.record_snapshot(&snap, &vr);
     let _ = daemon.store.battle_add_event(&ab.battle_id, "snapshot", &json!({
-        "snapshot_id": snap.snapshot_id, "seq": snap.seq, "mode": snap.mode, "mode_confidence": snap.mode_confidence,
+        "snapshot_id": snap.snapshot_id, "seq": snap.seq, "kind": snap.kind, "mode": snap.mode, "mode_confidence": snap.mode_confidence,
         "pause_verified": snap.pause_verified, "dp": snap.dp, "kills": snap.kills, "frame_artifact": snap.frame_artifact,
-        "unresolved": snap.unresolved, "source": snap.source, "evidence": vr.evidence,
+        "unresolved": snap.unresolved, "source": snap.source, "coverage": snap.coverage,
+        "capture_cost_ms": snap.capture_cost_ms, "evidence": vr.evidence,
     }));
     Ok((snap, ocr, vr))
 }
@@ -362,13 +472,13 @@ fn low_swipe(daemon: &Daemon, ab: &ActiveBattle, x1: i32, y1: i32, x2: i32, y2: 
 /// Poll fresh frames until the predicate accepts one, the timeout expires, or the outer
 /// deadline (advance budget) is reached. No input is sent here.
 fn wait_for_frame<P: Fn(&BattleOcr, &VisionResult) -> bool>(
-    daemon: &Daemon, ab: &mut ActiveBattle, outer_deadline: Instant, timeout: Duration, pred: P,
+    daemon: &Daemon, ab: &mut ActiveBattle, outer_deadline: Instant, timeout: Duration, kind: &str, pred: P,
 ) -> Result<(BattleSnapshot, BattleOcr, VisionResult), (String, Option<ErrorBody>)> {
     let deadline = Instant::now() + timeout;
     let poll = Duration::from_millis(daemon.config.battle.poll_ms.clamp(40, 1000));
     let mut last_err: Option<ErrorBody> = None;
     loop {
-        match observe_frame(daemon, ab, "fresh") {
+        match observe_frame(daemon, ab, kind) {
             Ok((snap, ocr, vr)) => {
                 if pred(&ocr, &vr) {
                     return Ok((snap, ocr, vr));
@@ -390,11 +500,11 @@ fn wait_for_frame<P: Fn(&BattleOcr, &VisionResult) -> bool>(
 }
 
 /// Wait until a fresh frame confirms the pause UI. Used after requesting pause; never assumes.
-fn confirm_pause_loop(daemon: &Daemon, ab: &mut ActiveBattle, timeout_ms: u64) -> Option<BattleSnapshot> {
+fn confirm_pause_loop(daemon: &Daemon, ab: &mut ActiveBattle, timeout_ms: u64, kind: &str) -> Option<BattleSnapshot> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(300));
     let poll = Duration::from_millis(daemon.config.battle.poll_ms.clamp(40, 1000));
     loop {
-        match observe_frame(daemon, ab, "fresh") {
+        match observe_frame(daemon, ab, kind) {
             Ok((snap, _ocr, vr)) => {
                 if vr.pause_verified {
                     return Some(snap);
@@ -426,6 +536,12 @@ fn handle_attach(daemon: &Arc<Daemon>, active: &mut Option<ActiveBattle>) -> Res
         return Err(ErrorBody::new(codes::BATTLE_SESSION_ACTIVE, format!("已有战斗会话 {}（{}）", a.battle_id, state_str(a.session.state())))
             .hint("先结束现有战斗会话")
             .details(json!({ "battle_id": a.battle_id, "state": state_str(a.session.state()) })));
+    }
+    // M6-5: verify the screen calibration (1280x720) and, when deploy is configured, the
+    // versioned deploy profile against the supported matrix BEFORE taking the device lease.
+    validate_screen_calibration(&daemon.config)?;
+    if let Some(profile) = &daemon.config.battle.deploy_profile {
+        validate_deploy_profile_support(profile, &daemon.config)?;
     }
     let battle_id = new_id("b");
     daemon.acquire_battle_lease(&battle_id)?;
@@ -460,6 +576,7 @@ fn handle_attach(daemon: &Arc<Daemon>, active: &mut Option<ActiveBattle>) -> Res
         last_advance: None,
         last_action: None,
         snapshot_seq: 0,
+        stats: BattleStats::default(),
     };
     persist(daemon, &ab, true);
     event(daemon, &ab, "attaching", &json!({ "note": "lease acquired; waiting for a verified pause frame" }));
@@ -468,7 +585,7 @@ fn handle_attach(daemon: &Arc<Daemon>, active: &mut Option<ActiveBattle>) -> Res
     let mut initial: Option<(BattleSnapshot, BattleOcr, VisionResult)> = None;
     let mut last_capture_err: Option<ErrorBody> = None;
     for _ in 0..3 {
-        match observe_frame(daemon, &mut ab, "fresh") {
+        match observe_frame(daemon, &mut ab, "session") {
             Ok(x) => {
                 let mode = x.2.mode;
                 let verified = x.2.pause_verified;
@@ -506,7 +623,7 @@ fn handle_attach(daemon: &Arc<Daemon>, active: &mut Option<ActiveBattle>) -> Res
             persist(daemon, &ab, true);
             let click = low_click(daemon, &ab, PAUSE_BUTTON_PX[0], PAUSE_BUTTON_PX[1]);
             event(daemon, &ab, "pause_requested", &json!({ "reason": "attach_running", "click_ok": click.is_ok() }));
-            let confirmed = if click.is_ok() { confirm_pause_loop(daemon, &mut ab, daemon.config.battle.pause_timeout_ms) } else { None };
+            let confirmed = if click.is_ok() { confirm_pause_loop(daemon, &mut ab, daemon.config.battle.pause_timeout_ms, "session") } else { None };
             if let Some(snap2) = confirmed {
                 let _ = ab.session.apply(Trigger::PauseVerified);
                 persist(daemon, &ab, true);
@@ -568,7 +685,7 @@ fn handle_snapshot(daemon: &Arc<Daemon>, active: &mut Option<ActiveBattle>, batt
     if let Some(ab) = active.as_mut() {
         if ab.battle_id != battle_id { return Err(not_found(battle_id)); }
         if fresh {
-            let (snap, _ocr, vr) = observe_frame(daemon, ab, "fresh")?;
+            let (snap, _ocr, vr) = observe_frame(daemon, ab, "manual")?;
             persist(daemon, ab, true);
             return Ok(json!({
                 "session": session_view(ab, true), "snapshot": snap,
@@ -596,7 +713,7 @@ fn handle_pause(daemon: &Arc<Daemon>, active: &mut Option<ActiveBattle>, battle_
         BattleState::Paused => {
             // Idempotent: first verify the current frame; only if the battle is actually running
             // do we send a pause click. If already paused no input is sent.
-            let (snap, _ocr, vr) = observe_frame(daemon, ab, "fresh")?;
+            let (snap, _ocr, vr) = observe_frame(daemon, ab, "paused")?;
             if vr.pause_verified {
                 let _ = ab.session.apply(Trigger::PauseVerified);
                 persist(daemon, ab, true);
@@ -607,7 +724,7 @@ fn handle_pause(daemon: &Arc<Daemon>, active: &mut Option<ActiveBattle>, battle_
                 persist(daemon, ab, true);
                 let click = low_click(daemon, ab, PAUSE_BUTTON_PX[0], PAUSE_BUTTON_PX[1]);
                 event(daemon, ab, "pause_requested", &json!({ "reason": "pause_endpoint_running_drift", "click_ok": click.is_ok() }));
-                let confirmed = if click.is_ok() { confirm_pause_loop(daemon, ab, daemon.config.battle.pause_timeout_ms) } else { None };
+                let confirmed = if click.is_ok() { confirm_pause_loop(daemon, ab, daemon.config.battle.pause_timeout_ms, "paused") } else { None };
                 if let Some(s2) = confirmed {
                     let _ = ab.session.apply(Trigger::PauseVerified);
                     persist(daemon, ab, true);
@@ -626,7 +743,7 @@ fn handle_pause(daemon: &Arc<Daemon>, active: &mut Option<ActiveBattle>, battle_
         }
         BattleState::PauseUnconfirmed | BattleState::NeedsAttention => {
             // Read-only frame check; no input is sent.
-            let (snap, _ocr, vr) = observe_frame(daemon, ab, "fresh")?;
+            let (snap, _ocr, vr) = observe_frame(daemon, ab, "paused")?;
             if vr.pause_verified {
                 let _ = ab.session.apply(Trigger::PauseVerified);
                 if ab.session.state() == BattleState::Paused || ab.session.state() == BattleState::NeedsAttention { ab.error = None; }
@@ -647,7 +764,7 @@ fn handle_acknowledge(daemon: &Arc<Daemon>, active: &mut Option<ActiveBattle>, b
     if ab.battle_id != battle_id { return Err(not_found(battle_id)); }
     match ab.session.state() {
         BattleState::NeedsAttention | BattleState::PauseUnconfirmed => {
-            let (snap, _ocr, vr) = observe_frame(daemon, ab, "fresh")?;
+            let (snap, _ocr, vr) = observe_frame(daemon, ab, "paused")?;
             if vr.pause_verified {
                 let _ = ab.session.apply(Trigger::PauseVerified);
             }
@@ -676,7 +793,7 @@ fn handle_end(daemon: &Arc<Daemon>, active: &mut Option<ActiveBattle>, battle_id
     let previous = state_str(ab.session.state());
     let mut final_pause_verified = ab.session.pause_verified();
     // Final observation only (no input). It records whether the game was paused at end.
-    if let Ok((snap, _ocr, vr)) = observe_frame(daemon, ab, "fresh") {
+    if let Ok((snap, _ocr, vr)) = observe_frame(daemon, ab, "paused") {
         final_pause_verified = vr.pause_verified || (final_pause_verified && ab.snapshot.as_ref().map(|s| s.snapshot_id == snap.snapshot_id).unwrap_or(false));
         if vr.pause_verified && !ab.session.pause_verified() {
             let _ = ab.session.apply(Trigger::PauseVerified);
@@ -705,11 +822,13 @@ fn handle_end(daemon: &Arc<Daemon>, active: &mut Option<ActiveBattle>, battle_id
 
 /// Current-session capabilities used by plan precheck. Pixels stay in battle.deploy_profile and
 /// are never echoed into the plan/precheck output beyond the semantic operator/tile/direction.
-fn plan_capabilities(daemon: &Daemon) -> RuntimeCapabilities {
+fn plan_capabilities(config: &DaemonConfig) -> RuntimeCapabilities {
     let calibration = Calibration::default();
-    let size_ok = daemon.config.ocr.expected_size == [calibration.width, calibration.height];
-    let profiles: Vec<DeployCapability> = match &daemon.config.battle.deploy_profile {
-        Some(p) if size_ok => vec![DeployCapability {
+    let profile_ok = config.battle.deploy_profile.as_ref()
+        .map(|p| validate_deploy_profile_support(p, config).is_ok())
+        .unwrap_or(false);
+    let profiles: Vec<DeployCapability> = match &config.battle.deploy_profile {
+        Some(p) if profile_ok => vec![DeployCapability {
             stage: p.stage.clone(),
             operator: p.operator.clone(),
             tile: p.tile,
@@ -717,7 +836,7 @@ fn plan_capabilities(daemon: &Daemon) -> RuntimeCapabilities {
         }],
         _ => Vec::new(),
     };
-    let calibration_valid = size_ok && daemon.config.battle.deploy_profile.is_some();
+    let calibration_valid = profile_ok;
     RuntimeCapabilities { calibration: calibration.id, calibration_valid, deploy_profiles: profiles }
 }
 
@@ -766,7 +885,7 @@ fn handle_set_plan(daemon: &Arc<Daemon>, active: &mut Option<ActiveBattle>, batt
 
     let outcome: Result<Value, ErrorBody> = match plan {
         Some(plan_doc) => {
-            let caps = plan_capabilities(daemon);
+            let caps = plan_capabilities(&daemon.config);
             let precheck = battle_runtime::plan::precheck_plan(&plan_doc, &caps);
             let hash = plan_hash.clone().unwrap_or_default();
             if precheck.get("valid").and_then(|v| v.as_bool()) != Some(true) {
@@ -833,7 +952,65 @@ fn precondition(msg: &str, details: Value) -> ErrorBody {
     ErrorBody::new(codes::PRECONDITION_FAILED, msg).details(details)
 }
 
-fn validate_action_profile(profile: &DeployProfile, action: &BattleAction) -> Result<(), ErrorBody> {
+pub const SUPPORTED_PROFILE_ID: &str = "1-7-second-formation-red-first-card-v1";
+
+fn supported_profile_matrix_json() -> Value {
+    json!({
+        "profile_id": SUPPORTED_PROFILE_ID, "profile_version": 1,
+        "calibration": battle_vision::CALIBRATION_ID, "screen_size": [1280, 720],
+        "stage": "1-7", "formation": "第二编队", "card_count": 12, "card_index": 0,
+        "operator": "红", "tile": [6, 5], "direction": "right",
+        "card_px": [65, 650], "tile_px": [850, 500], "direction_px": [990, 500],
+        "tap_confirm": false, "min_dp": 7,
+    })
+}
+
+fn validate_screen_calibration(config: &DaemonConfig) -> Result<(), ErrorBody> {
+    let cal = Calibration::default();
+    if config.ocr.expected_size != [cal.width, cal.height] {
+        return Err(ErrorBody::new(codes::CALIBRATION_INVALID, format!("当前画面标定只支持 {}x{}，配置 ocr.expected_size={:?}", cal.width, cal.height, config.ocr.expected_size))
+            .hint("恢复 1280x720 布局与 battle-calibration.v1-1280x720；不匹配时不会接管或发送输入")
+            .details(json!({ "calibration": cal.id, "expected_size": config.ocr.expected_size })));
+    }
+    Ok(())
+}
+
+/// M6-5: the deploy profile is a versioned, checkable calibration. Anything outside the current
+/// single supported matrix is rejected; the 1-7/第二编队/红 first-card premise is never a hidden
+/// default. Stage/formation/card order are operator-declared preconditions (the battle UI shows
+/// no reliable text for them) and are checked against this matrix plus the frame size check.
+fn validate_deploy_profile_support(profile: &DeployProfile, config: &DaemonConfig) -> Result<(), ErrorBody> {
+    let mut problems: Vec<String> = Vec::new();
+    if config.ocr.expected_size != [1280, 720] {
+        problems.push(format!("ocr.expected_size={:?} 不是 [1280,720]", config.ocr.expected_size));
+    }
+    if profile.profile_id.as_deref() != Some(SUPPORTED_PROFILE_ID) {
+        problems.push(format!("profile_id 必须是 {SUPPORTED_PROFILE_ID}"));
+    }
+    if profile.profile_version != Some(1) { problems.push("profile_version 必须是 1".into()); }
+    if profile.calibration.as_deref() != Some(battle_vision::CALIBRATION_ID) {
+        problems.push(format!("calibration 必须是 {}", battle_vision::CALIBRATION_ID));
+    }
+    if profile.stage != "1-7" { problems.push(format!("stage={} 不在支持矩阵（1-7）", profile.stage)); }
+    if profile.formation.as_deref() != Some("第二编队") { problems.push("formation 必须是 第二编队".into()); }
+    if profile.card_count != Some(12) { problems.push("card_count 必须是 12".into()); }
+    if profile.card_index != Some(0) { problems.push("card_index 必须是 0（红为首张卡片）".into()); }
+    if profile.operator != "红" { problems.push(format!("operator={} 不在支持矩阵（红）", profile.operator)); }
+    if profile.tile != [6, 5] { problems.push(format!("tile={:?} 不在支持矩阵（[6,5]）", profile.tile)); }
+    if profile.direction != "right" { problems.push(format!("direction={} 不在支持矩阵（right）", profile.direction)); }
+    if profile.card_px != [65, 650] { problems.push("card_px 必须是 [65,650]".into()); }
+    if profile.tile_px != [850, 500] { problems.push("tile_px 必须是 [850,500]".into()); }
+    if profile.direction_px != [990, 500] { problems.push("direction_px 必须是 [990,500]".into()); }
+    if profile.tap_confirm { problems.push("tap_confirm 必须是 false（方向拖拽即确认）".into()); }
+    if profile.min_dp != Some(7) { problems.push("min_dp 必须是 7（当前支持矩阵）".into()); }
+    if problems.is_empty() { return Ok(()); }
+    Err(ErrorBody::new(codes::CALIBRATION_INVALID, "部署标定 profile 与当前支持矩阵不匹配；拒绝接管/动作")
+        .hint("显式配置 battle.deploy_profile 的 profile_id/profile_version/calibration/formation/card_count/card_index；不要依赖默认值")
+        .details(json!({ "problems": problems, "supported_matrix": supported_profile_matrix_json() })))
+}
+
+fn validate_action_profile(profile: &DeployProfile, action: &BattleAction, config: &DaemonConfig) -> Result<(), ErrorBody> {
+    validate_deploy_profile_support(profile, config)?;
     if action.kind != "deploy" {
         return Err(ErrorBody::new(codes::UNSUPPORTED, format!("首版只实现 deploy 语义动作，不支持 {}", action.kind))
             .hint("skill / retreat / set_speed 尚未标定和验证，不会因为 deploy 可用而默认开放"));
@@ -879,7 +1056,7 @@ fn handle_action(daemon: &Arc<Daemon>, active: &mut Option<ActiveBattle>, battle
     let Some(profile) = daemon.config.battle.deploy_profile.clone() else {
         return Err(precondition("部署动作尚未标定（battle.deploy_profile 为空）", json!({ "hint": "首版范围固定：需在 config/agentd.json 的 battle.deploy_profile 配置 1-7 的一个干员/格子/方向像素标定" })));
     };
-    validate_action_profile(&profile, &action)?;
+    validate_action_profile(&profile, &action, &daemon.config)?;
     // Precondition: DP observed from the current snapshot and enough for the action.
     let dp = ab.snapshot.as_ref().and_then(|s| s.dp.as_i64());
     match (dp, profile.min_dp) {
@@ -926,7 +1103,7 @@ fn stored_command_result(rec: &Value) -> Result<Value, ErrorBody> {
 
 fn execute_deploy(daemon: &Arc<Daemon>, ab: &mut ActiveBattle, qa: &QueuedAction, advance_deadline: Instant) -> Result<Value, ErrorBody> {
     let profile = daemon.config.battle.deploy_profile.clone().ok_or_else(|| precondition("部署动作尚未标定", json!({})))?;
-    validate_action_profile(&profile, &qa.action)?;
+    validate_action_profile(&profile, &qa.action, &daemon.config)?;
     let timeout = Duration::from_millis(daemon.config.battle.action_timeout_ms.max(400));
     let mut steps: Vec<Value> = Vec::new();
 
@@ -943,7 +1120,7 @@ fn execute_deploy(daemon: &Arc<Daemon>, ab: &mut ActiveBattle, qa: &QueuedAction
 
     // Step 0: observe the current frame. Operator selection can survive a pause/resume cycle,
     // so clicking the card again would DESELECT it (observed on the real device 2026-12-29).
-    let pre = match observe_frame(daemon, ab, "fresh") {
+    let pre = match observe_frame(daemon, ab, "action") {
         Ok(x) => x,
         Err(e) => return Err(fail(ab, "initial_observation", format!("无法观察当前战斗画面：{}", e.message), &steps)),
     };
@@ -966,7 +1143,7 @@ fn execute_deploy(daemon: &Arc<Daemon>, ab: &mut ActiveBattle, qa: &QueuedAction
     }
     steps.push(json!({ "step": "card_to_tile_drag", "from": profile.card_px, "to": profile.tile_px, "sent": true }));
     event(daemon, ab, "deploy_step", &json!({ "action_id": qa.action_id, "step": "card_to_tile_drag", "from": profile.card_px, "to": profile.tile_px }));
-    match wait_for_frame(daemon, ab, advance_deadline, timeout, |ocr, _vr| battle_vision::direction_ui_visible(ocr)) {
+    match wait_for_frame(daemon, ab, advance_deadline, timeout, "action", |ocr, _vr| battle_vision::direction_ui_visible(ocr)) {
         Ok((snap, _ocr, _vr)) => {
             steps.push(json!({ "step": "direction_ui_verified", "snapshot_id": snap.snapshot_id, "frame_artifact": snap.frame_artifact }));
             event(daemon, ab, "deploy_step", &json!({ "action_id": qa.action_id, "step": "direction_ui_verified", "snapshot_id": snap.snapshot_id }));
@@ -996,7 +1173,7 @@ fn execute_deploy(daemon: &Arc<Daemon>, ab: &mut ActiveBattle, qa: &QueuedAction
     // Step 4: verify with a fresh frame: DP must drop by the deployment cost (fewer DP than before)
     // and the operator card panel must no longer be in the selected state.
     let dp_expect = dp_before;
-    match wait_for_frame(daemon, ab, advance_deadline, timeout, |ocr, vr| {
+    match wait_for_frame(daemon, ab, advance_deadline, timeout, "action", |ocr, vr| {
         let dp_ok = match (vr.dp.value, dp_expect) {
             (Some(now), Some(before)) => now < before,
             _ => false,
@@ -1141,7 +1318,7 @@ fn build_plan_action(daemon: &Daemon, rule_id: &str, action: &Value, plan_versio
             .hint("恢复标定后重新设置计划；失败会先暂停并进入 needs_attention")
             .details(json!({ "rule_id": rule_id, "action": action, "phase": "plan_dispatch_precheck" })));
     };
-    validate_action_profile(&profile, &parsed)
+    validate_action_profile(&profile, &parsed, &daemon.config)
         .map_err(|e| e.details(json!({ "rule_id": rule_id, "action": action, "phase": "plan_dispatch_precheck" })))?;
     let action_id = new_id("ba");
     Ok(QueuedAction {
@@ -1159,6 +1336,10 @@ fn run_advance_window(daemon: &Arc<Daemon>, ab: &mut ActiveBattle, rx: &Receiver
     // the previous window stopped, and this window adds only its own unpaused runtime.
     let plan_base = ab.plan.as_ref().map(|p| p.active_ms).unwrap_or(0);
     let plan_poll = Duration::from_millis(daemon.config.battle.poll_ms.clamp(40, 1000));
+    // M5-1 periodic sampling: disabled when sampling_ms=0. The cadence restarts after each
+    // sample; a sample is only started when the remaining budget can absorb its measured cost.
+    let sampling_ms = daemon.config.battle.sampling_ms;
+    let mut next_periodic: Option<Instant> = if sampling_ms > 0 { Some(t0 + Duration::from_millis(sampling_ms)) } else { None };
     let mut action_results: Vec<Value> = Vec::new();
     let mut failure: Option<ErrorBody> = None;
     let mut early = false;
@@ -1175,7 +1356,7 @@ fn run_advance_window(daemon: &Arc<Daemon>, ab: &mut ActiveBattle, rx: &Receiver
 
     // 1b. Before sending action input, observe that the battle is actually running again.
     if failure.is_none() && !ab.pending_actions.is_empty() {
-        match wait_for_frame(daemon, ab, deadline, Duration::from_millis(4500), |_ocr, vr| vr.mode == VisionMode::Running) {
+        match wait_for_frame(daemon, ab, deadline, Duration::from_millis(4500), "event", |_ocr, vr| vr.mode == VisionMode::Running) {
             Ok((_snap, _ocr, _vr)) => { event(daemon, ab, "advance_running_verified", &json!({ "command_id": command_id })); }
             Err((reason, _)) => {
                 failure = Some(ErrorBody::new(codes::TRIGGER_TIMEOUT, format!("点击继续后未能在时限内观察到战斗进入运行状态（{reason}）；未执行排队动作"))
@@ -1201,6 +1382,7 @@ fn run_advance_window(daemon: &Arc<Daemon>, ab: &mut ActiveBattle, rx: &Receiver
                 }
                 Err(e) => {
                     let err = with_snapshot_evidence(ab, e);
+                    ab.stats.action_failures += 1;
                     ab.last_action = Some(json!({ "command_id": qa.command_id, "action_id": qa.action_id, "action": qa.action, "status": "failed", "error": err }));
                     event(daemon, ab, "action_failed", &json!({ "command_id": qa.command_id, "action_id": qa.action_id, "error": err, "action": qa.action }));
                     // A failed manual action stops this window and needs_attention, but does not
@@ -1214,8 +1396,16 @@ fn run_advance_window(daemon: &Arc<Daemon>, ab: &mut ActiveBattle, rx: &Receiver
         // budget wait so the window still ends with the normal automatic pause.
         let open = ab.plan.as_ref().map(|p| p.has_open_rules()).unwrap_or(false);
         if !open { break; }
+        // A due periodic tick is satisfied by this evaluation frame (no extra capture) and the
+        // snapshot is labelled periodic; otherwise it is an event/plan evaluation frame.
+        let sample_kind = if let Some(due) = next_periodic {
+            if Instant::now() >= due {
+                next_periodic = Some(Instant::now() + Duration::from_millis(sampling_ms));
+                "periodic"
+            } else { "event" }
+        } else { "event" };
         let active_ms = plan_base + t0.elapsed().as_millis() as u64;
-        let (snapshot_id, dp, kills, running) = match observe_frame(daemon, ab, "fresh") {
+        let (snapshot_id, dp, kills, running) = match observe_frame(daemon, ab, sample_kind) {
             Ok((snap, _ocr, vr)) => (
                 snap.snapshot_id.clone(),
                 snap.dp.as_i64(),
@@ -1278,6 +1468,7 @@ fn run_advance_window(daemon: &Arc<Daemon>, ab: &mut ActiveBattle, rx: &Receiver
                     Ok(q) => q,
                     Err(e) => {
                         if let Some(plan) = ab.plan.as_mut() { plan.fail_rule(rule_index, "invalid_action"); }
+                        ab.stats.action_failures += 1;
                         let err = with_snapshot_evidence(ab, e);
                         event(daemon, ab, "plan_action_failed", &json!({
                             "command_id": command_id, "plan_version": version, "rule_id": rule_id,
@@ -1310,6 +1501,7 @@ fn run_advance_window(daemon: &Arc<Daemon>, ab: &mut ActiveBattle, rx: &Receiver
                     }
                     Err(e) => {
                         let err = with_snapshot_evidence(ab, e);
+                        ab.stats.action_failures += 1;
                         if let Some(plan) = ab.plan.as_mut() { plan.fail_rule(rule_index, "action_not_verified"); }
                         event(daemon, ab, "plan_action_failed", &json!({
                             "command_id": command_id, "plan_version": version, "rule_id": rule_id,
@@ -1331,14 +1523,48 @@ fn run_advance_window(daemon: &Arc<Daemon>, ab: &mut ActiveBattle, rx: &Receiver
         }
     }
 
-    // 3. Wait out the rest of the budget (or stop immediately on early pause / failure).
+    // 3. Wait out the rest of the budget (or stop immediately on early pause / failure),
+    //    taking budget-aware periodic snapshots when enabled (M5-1). The deadline/pause always
+    //    wins: a periodic sample never starts unless remaining budget > last sample cost + margin.
     while failure.is_none() && !early {
-        let now = Instant::now();
-        if now >= deadline { break; }
         poll_during_advance(ab, rx, &mut early, deferred);
         if early { break; }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        std::thread::sleep(remaining.min(Duration::from_millis(40)));
+        let now = Instant::now();
+        if now >= deadline { break; }
+        if let Some(due) = next_periodic {
+            if now >= due {
+                let remaining = deadline.saturating_duration_since(now);
+                let estimated = Duration::from_millis(ab.stats.last_sample_cost_ms.max(1));
+                let margin = Duration::from_millis(daemon.config.battle.sampling_margin_ms);
+                if remaining <= estimated + margin {
+                    ab.stats.sampling_gaps += 1;
+                    let gap = json!({
+                        "command_id": command_id, "reason": "budget_headroom",
+                        "remaining_ms": remaining.as_millis() as u64,
+                        "estimated_sample_cost_ms": estimated.as_millis() as u64,
+                        "margin_ms": margin.as_millis() as u64,
+                    });
+                    ab.stats.last_sampling_gap = Some(gap.clone());
+                    event(daemon, ab, "sampling_gap", &gap);
+                    next_periodic = None;
+                    continue;
+                }
+                match observe_frame(daemon, ab, "periodic") {
+                    Ok(_) => {}
+                    Err(e) => {
+                        let _ = daemon.store.battle_add_event(&ab.battle_id, "observation_error", &json!({ "error": e, "phase": "periodic_sampling" }));
+                    }
+                }
+                next_periodic = Some(Instant::now() + Duration::from_millis(sampling_ms));
+                continue;
+            }
+        }
+        let mut wake = deadline;
+        if let Some(due) = next_periodic {
+            if due < wake { wake = due; }
+        }
+        let sleep = wake.saturating_duration_since(Instant::now()).min(Duration::from_millis(40));
+        if !sleep.is_zero() { std::thread::sleep(sleep); }
     }
 
     // 4. Request pause; the input is sent while still inside the advance window.
@@ -1359,16 +1585,19 @@ fn run_advance_window(daemon: &Arc<Daemon>, ab: &mut ActiveBattle, rx: &Receiver
     let _ = ab.session.apply(stop_trigger);
     event(daemon, ab, "pause_requested", &json!({ "command_id": command_id, "reason": if failure.is_some() { "action_failed_or_rule_timeout" } else if early { "early_pause" } else { "budget_exhausted" }, "pause_click": pause_click, "wall_ms": wall_at_stop }));
 
-    // 5. Confirm pause from fresh frames only.
-    let confirmed = if pause_click.as_ref().map(|r| r.is_ok()).unwrap_or(false) || !resume_ok {
-        confirm_pause_loop(daemon, ab, daemon.config.battle.pause_timeout_ms)
-    } else {
-        confirm_pause_loop(daemon, ab, daemon.config.battle.pause_timeout_ms)
-    };
+    // 5. Confirm pause from fresh frames only. Failure paths keep a distinct snapshot kind so
+    //    the timeline shows where verification stopped.
+    let confirm_kind = if failure.is_some() { "failure" } else { "paused" };
+    let pause_confirm_t0 = Instant::now();
+    let confirmed = confirm_pause_loop(daemon, ab, daemon.config.battle.pause_timeout_ms, confirm_kind);
+    let pause_confirm_ms = pause_confirm_t0.elapsed().as_millis() as u64;
 
     if let Some(snap) = confirmed {
         let _ = ab.session.apply(Trigger::PauseVerified);
         let wall_ms = t0.elapsed().as_millis() as u64;
+        ab.stats.advances += 1;
+        ab.stats.advance_wall_ms_total += wall_ms;
+        ab.stats.pause_confirm_ms_total += pause_confirm_ms;
         if let Some(r) = ab.session.last_advance.as_mut() {
             r.wall_ms = wall_ms;
             r.observed_game_ms = None;
@@ -1390,6 +1619,9 @@ fn run_advance_window(daemon: &Arc<Daemon>, ab: &mut ActiveBattle, rx: &Receiver
             "resume_click": resume_click,
             "pause_click": pause_click,
             "plan": plan_report,
+            "sampling_ms": sampling_ms,
+            "pause_confirm_ms": pause_confirm_ms,
+            "observability": ab.stats.to_json(),
             "snapshot": snap,
         });
         ab.last_advance = Some(report.clone());
@@ -1415,10 +1647,14 @@ fn run_advance_window(daemon: &Arc<Daemon>, ab: &mut ActiveBattle, rx: &Receiver
     } else {
         let _ = ab.session.apply(Trigger::PauseFailed);
         let wall_ms = t0.elapsed().as_millis() as u64;
+        ab.stats.advances += 1;
+        ab.stats.advance_wall_ms_total += wall_ms;
+        ab.stats.pause_confirm_ms_total += pause_confirm_ms;
         let err = ErrorBody::new(codes::PAUSE_UNCONFIRMED, "推进结束后已请求暂停，但未能在时限内从画面确认暂停；已停止所有输入，会话保持 pause_unconfirmed")
             .hint("会话仍持有设备租约并拒绝输入，只允许查询/结束；人工确认游戏状态后显式结束会话")
             .details(json!({
                 "battle_id": ab.battle_id, "command_id": command_id, "requested_ms": budget_ms, "wall_ms": wall_ms,
+                "pause_confirm_ms": pause_confirm_ms,
                 "pause_verified": false, "early_pause": early, "actions": action_results, "action_failures": failure,
                 "resume_click": resume_click, "pause_click": pause_click, "last_snapshot": ab.snapshot,
             }));
@@ -1430,6 +1666,9 @@ fn run_advance_window(daemon: &Arc<Daemon>, ab: &mut ActiveBattle, rx: &Receiver
             "early_pause": early, "actions_executed": action_results.len(), "actions": action_results,
             "resume_click": resume_click, "pause_click": pause_click, "snapshot": ab.snapshot, "error": err,
             "plan": plan_report,
+            "sampling_ms": sampling_ms,
+            "pause_confirm_ms": pause_confirm_ms,
+            "observability": ab.stats.to_json(),
         }));
         event(daemon, ab, "advance_pause_unconfirmed", &json!({ "command_id": command_id, "error": err, "actions": action_results }));
         persist(daemon, ab, true);
@@ -1498,6 +1737,12 @@ mod m4_fake_io_tests {
             confirm_px: [0, 0],
             tap_confirm: false,
             min_dp: Some(7),
+            profile_id: Some(SUPPORTED_PROFILE_ID.into()),
+            profile_version: Some(1),
+            calibration: Some(battle_vision::CALIBRATION_ID.into()),
+            formation: Some("第二编队".into()),
+            card_count: Some(12),
+            card_index: Some(0),
         });
         edit(&mut cfg);
         std::fs::write(home.join("config").join("agentd.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
@@ -1521,6 +1766,7 @@ mod m4_fake_io_tests {
         fail_resume: bool,
         fail_pause: bool,
         ocr_error: bool,
+        capture_delay_ms: u64,
         frames: u64,
         clicks: Vec<(i32, i32)>,
         swipes: Vec<(i32, i32, i32, i32, u64)>,
@@ -1549,6 +1795,7 @@ mod m4_fake_io_tests {
     impl BattleIo for FakeIo {
         fn capture_png(&self) -> Result<CapturedPng, ErrorBody> {
             let mut st = self.state.lock().unwrap();
+            if st.capture_delay_ms > 0 { std::thread::sleep(Duration::from_millis(st.capture_delay_ms)); }
             st.frames += 1;
             Ok(CapturedPng {
                 frame_id: format!("fakeframe{}", st.frames),
@@ -1646,8 +1893,9 @@ mod m4_fake_io_tests {
             last_advance: None,
             last_action: None,
             snapshot_seq: 0,
+            stats: BattleStats::default(),
         };
-        let _ = observe_frame(daemon, &mut ab, "fresh").expect("initial fake frame");
+        let _ = observe_frame(daemon, &mut ab, "session").expect("initial fake frame");
         Some(ab)
     }
 
@@ -1996,5 +2244,249 @@ mod m4_fake_io_tests {
         std::thread::sleep(Duration::from_millis(150));
         let after_pause_sleep = active.as_ref().unwrap().plan.as_ref().unwrap().active_ms;
         assert_eq!(before, after_pause_sleep, "active_ms must not move while paused");
+    }
+
+    #[test]
+    fn periodic_sampling_is_budget_aware_and_pause_has_priority() {
+        let td = test_daemon(|c| { c.battle.sampling_ms = 60; c.battle.sampling_margin_ms = 80; });
+        let io = Arc::new(FakeIo::new(true, Some(50), Some(0)));
+        io.with(|s| { s.capture_delay_ms = 30; });
+        let mut active = make_active(&td.daemon, io.clone());
+        let battle_id = active.as_ref().unwrap().battle_id.clone();
+        let r = advance(&td.daemon, &mut active, 500, "samp-1").expect("advance with periodic sampling");
+        assert_eq!(r["advance"]["pause_verified"], json!(true));
+        assert_eq!(r["advance"]["actions_executed"], json!(0));
+        assert_eq!(r["advance"]["snapshot"]["kind"], json!("paused"));
+        assert_eq!(r["advance"]["sampling_ms"], json!(60));
+        let wall = r["advance"]["wall_ms"].as_u64().unwrap();
+        assert!(wall < 500 + 600, "sampling must not extend the budget beyond pause-confirm overhead: wall={wall}");
+        let snaps = td.daemon.store.battle_snapshots_timeline(&battle_id, 0, 200, None).unwrap();
+        let periodic = snaps.iter().filter(|s| s["kind"] == json!("periodic")).count();
+        assert!(periodic >= 2, "expected periodic snapshots, got {periodic} of {}", snaps.len());
+        assert!(snaps.iter().any(|s| s["kind"] == json!("paused")));
+        // Periodic snapshots carry M5 metadata and never guess unit fields.
+        let p = snaps.iter().find(|s| s["kind"] == json!("periodic")).unwrap();
+        assert_eq!(p["units"]["status"], json!("unresolved"));
+        assert_eq!(p["units"]["operators"]["status"], json!("unresolved"));
+        assert_eq!(p["units"]["enemies"]["status"], json!("unresolved"));
+        assert!(p["coverage"].as_f64().unwrap() > 0.0 && p["coverage"].as_f64().unwrap() <= 1.0);
+        assert!(p["capture_cost_ms"].as_u64().unwrap() >= 30);
+        let gaps = plan_events(&td.daemon, &battle_id, "sampling_gap");
+        assert!(!gaps.is_empty(), "budget headroom gap must be recorded");
+        assert_eq!(gaps[0]["data"]["reason"], json!("budget_headroom"));
+        assert!(gaps[0]["data"]["remaining_ms"].as_u64().unwrap() <= gaps[0]["data"]["estimated_sample_cost_ms"].as_u64().unwrap() + gaps[0]["data"]["margin_ms"].as_u64().unwrap());
+        let ab = active.as_ref().unwrap();
+        assert_eq!(ab.stats.sampling_gaps, gaps.len() as u64);
+        assert_eq!(ab.stats.periodic_snapshots, periodic as u64);
+        assert!(ab.stats.to_json()["ocr_unknown_rate"].as_f64().is_some());
+        assert!(r["advance"]["observability"]["periodic_snapshots"].as_u64().unwrap() >= 2);
+        assert!(r["advance"]["pause_confirm_ms"].as_u64().is_some());
+
+        // No headroom for even one sample: skip, record sampling_gap, and still pause at the deadline.
+        let td2 = test_daemon(|c| { c.battle.sampling_ms = 20; c.battle.sampling_margin_ms = 60; });
+        let io2 = Arc::new(FakeIo::new(true, Some(50), Some(0)));
+        io2.with(|s| { s.capture_delay_ms = 250; });
+        let mut active2 = make_active(&td2.daemon, io2.clone());
+        let b2 = active2.as_ref().unwrap().battle_id.clone();
+        let r2 = advance(&td2.daemon, &mut active2, 300, "samp-2").expect("advance with no headroom");
+        assert_eq!(r2["advance"]["pause_verified"], json!(true));
+        let periodic2 = td2.daemon.store.battle_snapshots_timeline(&b2, 0, 200, Some("periodic")).unwrap();
+        assert!(periodic2.is_empty(), "no periodic sample fits in the remaining budget");
+        let gaps2 = plan_events(&td2.daemon, &b2, "sampling_gap");
+        assert!(!gaps2.is_empty());
+        assert!(gaps2[0]["data"]["remaining_ms"].as_u64().unwrap() < 300);
+    }
+
+    #[test]
+    fn periodic_snapshot_unknown_fields_are_never_filled_from_older_frames() {
+        let td = test_daemon(|c| { c.battle.sampling_ms = 60; c.battle.sampling_margin_ms = 40; });
+        let io = Arc::new(FakeIo::new(true, Some(50), Some(1)));
+        let mut active = make_active(&td.daemon, io.clone());
+        let battle_id = active.as_ref().unwrap().battle_id.clone();
+        // The earlier frame had dp=50/kills=1; the next frames lose both fields (OCR failure).
+        io.with(|s| { s.dp = None; s.kills = None; });
+        let r = advance(&td.daemon, &mut active, 350, "u-m5-1").unwrap();
+        assert_eq!(r["advance"]["actions_executed"], json!(0));
+        let snaps = td.daemon.store.battle_snapshots_timeline(&battle_id, 0, 200, Some("periodic")).unwrap();
+        assert!(!snaps.is_empty());
+        for s in &snaps {
+            assert_eq!(s["dp"]["status"], json!("unresolved"), "dp must not be copied from the older frame: {s}");
+            assert!(s["dp"].get("value").is_none());
+            assert_eq!(s["kills"]["status"], json!("unresolved"));
+            let cov = s["coverage"].as_f64().unwrap();
+            assert!((cov - 0.25).abs() < 1e-9, "only speed is readable in this fake frame: cov={cov} {s}");
+            assert_eq!(s["mode"], json!("unknown"));
+        }
+        let ab = active.as_ref().unwrap();
+        assert_eq!(ab.snapshot.as_ref().unwrap().dp.status, "unresolved");
+        assert!(ab.stats.unknown_by_field.get("dp").copied().unwrap_or(0) >= 1);
+        assert!(ab.stats.samples_unknown >= 1);
+        // When DP becomes readable again in a later window it resolves on a fresh frame.
+        io.set_dp(Some(40));
+        let r = advance(&td.daemon, &mut active, 250, "u-m5-2").unwrap();
+        assert_eq!(r["advance"]["snapshot"]["dp"]["value"], json!(40));
+    }
+
+    #[test]
+    fn pause_unconfirmed_blocks_input_allows_only_query_ack_end_and_end_reports_error() {
+        let td = test_daemon(|c| { c.battle.pause_timeout_ms = 400; });
+        let io = Arc::new(FakeIo::new(true, Some(50), Some(0)));
+        io.with(|s| { s.fail_pause = true; });
+        let mut active = make_active(&td.daemon, io.clone());
+        let battle_id = active.as_ref().unwrap().battle_id.clone();
+        let err = advance(&td.daemon, &mut active, 250, "pu-adv-1").expect_err("pause not confirmed");
+        assert_eq!(err.code, codes::PAUSE_UNCONFIRMED, "{err:?}");
+        let ab = active.as_ref().unwrap();
+        assert_eq!(ab.session.state(), BattleState::PauseUnconfirmed);
+        assert!(!ab.session.pause_verified());
+        assert!(ab.error.as_ref().map(|e| e.code.as_str()) == Some(codes::PAUSE_UNCONFIRMED));
+        let clicks_before = io.clicks().len();
+        let swipes_before = io.swipes().len();
+        // Mutating commands are rejected without sending any input.
+        let e = advance(&td.daemon, &mut active, 200, "pu-adv-2").expect_err("advance rejected");
+        assert!(matches!(e.code.as_str(), codes::PAUSE_UNCONFIRMED | codes::BATTLE_NOT_PAUSED), "{e:?}");
+        let e = handle_action(&td.daemon, &mut active, &battle_id, json!({"type":"deploy","operator":"红","tile":[6,5],"direction":"right"}), "pu-act-1").expect_err("action rejected");
+        assert_eq!(e.code, codes::BATTLE_NOT_PAUSED);
+        let e = set_plan(&td.daemon, &mut active, Some(plan_doc(vec![deploy_rule("r", json!({"dp_gte":1}), json!({"once":true}))])), None).expect_err("plan rejected");
+        assert_eq!(e.code, codes::BATTLE_NOT_PAUSED);
+        assert_eq!(io.clicks().len(), clicks_before, "no input on rejected commands");
+        assert_eq!(io.swipes().len(), swipes_before);
+        // Query (snapshot) is allowed and read-only.
+        let snap = handle_snapshot(&td.daemon, &mut active, &battle_id, true).expect("snapshot read allowed");
+        assert_eq!(snap["session"]["state"], json!("pause_unconfirmed"));
+        assert_eq!(io.clicks().len(), clicks_before, "snapshot only captures");
+        // Acknowledge cannot leave pause_unconfirmed without a verified pause frame.
+        let e = handle_acknowledge(&td.daemon, &mut active, &battle_id).expect_err("ack still unconfirmed");
+        assert_eq!(e.code, codes::PAUSE_UNCONFIRMED);
+        // Acknowledge leaves pause_unconfirmed but cannot claim Paused without a verified frame;
+        // the session stays in NeedsAttention and still refuses input.
+        let ab = active.as_ref().unwrap();
+        assert_eq!(ab.session.state(), BattleState::NeedsAttention);
+        assert!(!ab.session.pause_verified());
+        // End releases the lease and visibly reports the unconfirmed pause.
+        let ended = handle_end(&td.daemon, &mut active, &battle_id).expect("end visible result");
+        assert_eq!(ended["ended"], json!(true));
+        assert_eq!(ended["final_pause_verified"], json!(false));
+        assert_eq!(ended["session"]["error"]["code"], json!(codes::PAUSE_UNCONFIRMED));
+        assert!(active.is_none(), "actor drops the ended session");
+        assert!(td.daemon.lease_owner().is_none(), "lease released after end");
+        let row = td.daemon.store.battle_row(&battle_id).unwrap().unwrap();
+        assert_eq!(row["state"], json!("ended"));
+        assert_eq!(row["error"]["code"], json!(codes::PAUSE_UNCONFIRMED));
+        assert!(td.daemon.acquire_battle_lease("next-owner").is_ok());
+        assert!(td.daemon.release_lease("battle", "next-owner"));
+    }
+
+    #[test]
+    fn concurrent_commands_during_advance_are_rejected_and_early_pause_is_replied_after_stop() {
+        let td = test_daemon(|_| {});
+        let io = Arc::new(FakeIo::new(true, Some(50), Some(0)));
+        let mut active = make_active(&td.daemon, io.clone());
+        let battle_id = active.as_ref().unwrap().battle_id.clone();
+        let (tx, rx) = mpsc::channel::<BattleRequest>();
+        let tx2 = tx.clone();
+        let bid = battle_id.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            let mut pending: Vec<(&str, mpsc::Receiver<Result<Value, ErrorBody>>)> = Vec::new();
+            let mut send = |name: &'static str, req: BattleRequest| {
+                let (rtx, rrx) = mpsc::channel::<Result<Value, ErrorBody>>();
+                // Replace the placeholder reply sender inside the request.
+                let req = match (name, req) {
+                    ("pause", BattleRequest::Pause { battle_id, .. }) => BattleRequest::Pause { battle_id, reply: rtx },
+                    ("snapshot", BattleRequest::Snapshot { battle_id, fresh, .. }) => BattleRequest::Snapshot { battle_id, fresh, reply: rtx },
+                    ("advance", BattleRequest::Advance { battle_id, budget_ms, command_id, .. }) => BattleRequest::Advance { battle_id, budget_ms, command_id, reply: rtx },
+                    ("action", BattleRequest::Action { battle_id, action, command_id, .. }) => BattleRequest::Action { battle_id, action, command_id, reply: rtx },
+                    ("plan", BattleRequest::SetPlan { battle_id, plan, command_id, .. }) => BattleRequest::SetPlan { battle_id, plan, command_id, reply: rtx },
+                    ("end", BattleRequest::End { battle_id, .. }) => BattleRequest::End { battle_id, reply: rtx },
+                    (_, other) => other,
+                };
+                tx2.send(req).unwrap();
+                pending.push((name, rrx));
+            };
+            let dummy = || { let (rtx, _rrx) = mpsc::channel(); rtx };
+            send("pause", BattleRequest::Pause { battle_id: bid.clone(), reply: dummy() });
+            send("snapshot", BattleRequest::Snapshot { battle_id: bid.clone(), fresh: true, reply: dummy() });
+            send("advance", BattleRequest::Advance { battle_id: bid.clone(), budget_ms: 500, command_id: "conc-other".into(), reply: dummy() });
+            send("action", BattleRequest::Action { battle_id: bid.clone(), action: json!({"type":"deploy","operator":"红","tile":[6,5],"direction":"right"}), command_id: "conc-act".into(), reply: dummy() });
+            send("plan", BattleRequest::SetPlan { battle_id: bid.clone(), plan: Some(plan_doc(vec![deploy_rule("r", json!({"dp_gte":1}), json!({"once":true}))])), command_id: None, reply: dummy() });
+            send("end", BattleRequest::End { battle_id: bid.clone(), reply: dummy() });
+            pending
+        });
+        let t0 = Instant::now();
+        let r = handle_advance(&td.daemon, &mut active, &rx, &battle_id, 1500, "conc-main").expect("advance with early pause");
+        let elapsed = t0.elapsed();
+        assert_eq!(r["advance"]["early_pause"], json!(true), "{r}");
+        assert_eq!(r["advance"]["pause_verified"], json!(true));
+        assert!(elapsed < Duration::from_millis(1400), "early pause must stop before the budget: {elapsed:?}");
+        let mut pending = handle.join().unwrap();
+        for (name, rrx) in pending.drain(..) {
+            let res = rrx.recv_timeout(Duration::from_secs(2)).expect("reply must arrive after the window");
+            match name {
+                "pause" => {
+                    let v = res.expect("deferred pause reply ok");
+                    assert_eq!(v["state"], json!("paused"));
+                }
+                "snapshot" => assert_eq!(res.unwrap_err().code, codes::CONTROL_BUSY),
+                "advance" => assert_eq!(res.unwrap_err().code, codes::CONTROL_BUSY),
+                "action" => assert_eq!(res.unwrap_err().code, codes::BATTLE_NOT_PAUSED),
+                "plan" => assert_eq!(res.unwrap_err().code, codes::CONTROL_BUSY),
+                "end" => assert_eq!(res.unwrap_err().code, codes::CONTROL_BUSY),
+                other => panic!("unexpected name {other}"),
+            }
+        }
+        // Replaying the finished advance command returns the stored result and sends no input.
+        let clicks = io.clicks().len();
+        let swipes = io.swipes().len();
+        let r2 = advance(&td.daemon, &mut active, 1500, "conc-main").unwrap();
+        assert_eq!(r2["replayed"], json!(true));
+        assert_eq!(io.clicks().len(), clicks);
+        assert_eq!(io.swipes().len(), swipes);
+        assert_eq!(active.as_ref().unwrap().session.state(), BattleState::Paused);
+        assert!(active.as_ref().unwrap().session.pause_verified());
+    }
+
+    #[test]
+    fn versioned_deploy_profile_mismatches_are_rejected() {
+        let td = test_daemon(|_| {});
+        let cfg = &td.daemon.config;
+        let profile = cfg.battle.deploy_profile.clone().unwrap();
+        assert!(validate_deploy_profile_support(&profile, cfg).is_ok());
+        assert!(validate_screen_calibration(cfg).is_ok());
+        let action: BattleAction = serde_json::from_value(json!({"type":"deploy","operator":"红","tile":[6,5],"direction":"right"})).unwrap();
+        assert!(validate_action_profile(&profile, &action, cfg).is_ok());
+        let mut bad = profile.clone();
+        bad.formation = Some("第一编队".into());
+        let e = validate_deploy_profile_support(&bad, cfg).unwrap_err();
+        assert_eq!(e.code, codes::CALIBRATION_INVALID);
+        assert!(e.details.unwrap()["problems"].to_string().contains("formation"));
+        let mut bad = profile.clone();
+        bad.card_count = Some(11);
+        assert_eq!(validate_deploy_profile_support(&bad, cfg).unwrap_err().code, codes::CALIBRATION_INVALID);
+        let mut bad = profile.clone();
+        bad.card_index = None;
+        assert_eq!(validate_deploy_profile_support(&bad, cfg).unwrap_err().code, codes::CALIBRATION_INVALID);
+        let mut bad = profile.clone();
+        bad.calibration = Some("battle-calibration.v2".into());
+        assert_eq!(validate_deploy_profile_support(&bad, cfg).unwrap_err().code, codes::CALIBRATION_INVALID);
+        let mut bad = profile.clone();
+        bad.operator = "阿米娅".into();
+        assert_eq!(validate_deploy_profile_support(&bad, cfg).unwrap_err().code, codes::CALIBRATION_INVALID);
+        let mut bad = profile.clone();
+        bad.tile_px = [851, 500];
+        assert_eq!(validate_deploy_profile_support(&bad, cfg).unwrap_err().code, codes::CALIBRATION_INVALID);
+        let mut bad_cfg = td.daemon.config.clone();
+        bad_cfg.ocr.expected_size = [1920, 1080];
+        assert_eq!(validate_screen_calibration(&bad_cfg).unwrap_err().code, codes::CALIBRATION_INVALID);
+        assert_eq!(validate_action_profile(&profile, &action, &bad_cfg).unwrap_err().code, codes::CALIBRATION_INVALID);
+        // Plan precheck rejects deploy when the profile is not part of the supported matrix.
+        let mut bad_cfg = td.daemon.config.clone();
+        bad_cfg.battle.deploy_profile.as_mut().unwrap().formation = Some("第一编队".into());
+        let caps = plan_capabilities(&bad_cfg);
+        assert!(!caps.calibration_valid);
+        let doc = plan_doc(vec![deploy_rule("r", json!({"dp_gte": 1}), json!({"once": true}))]);
+        let pre = battle_runtime::plan::precheck_plan(&doc, &caps);
+        assert_eq!(pre["valid"], json!(false), "{pre}");
+        assert_eq!(pre["rules"][0]["supported"], json!(false));
     }
 }

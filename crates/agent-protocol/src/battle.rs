@@ -5,6 +5,11 @@ use serde_json::Value;
 
 pub const SNAPSHOT_SCHEMA: &str = "battle_snapshot.v1";
 pub const SESSION_SCHEMA: &str = "battle_session.v1";
+/// Snapshot kinds (M5-2): session/manual frames, periodic sampling, plan/event frames, action
+/// before/after/verification frames, verified pause frames and failure evidence frames.
+pub const SNAPSHOT_KINDS: &[&str] = &["session", "manual", "event", "periodic", "action", "paused", "failure"];
+
+fn default_snapshot_kind() -> String { "event".into() }
 
 /// One fact read from a frame. status is "resolved" or "unresolved"; when unresolved the
 /// value is absent and reason explains why (occluded / low_confidence / not_visible / ...).
@@ -38,6 +43,9 @@ pub struct BattleSnapshot {
     pub snapshot_id: String,
     pub seq: u64,
     pub captured_at: String,
+    /// M5-2 snapshot kind: session | manual | event | periodic | action | paused | failure.
+    #[serde(default = "default_snapshot_kind")]
+    pub kind: String,
     pub frame_id: Option<String>,
     pub frame_artifact: Option<String>,
     pub calibration: String,
@@ -50,11 +58,19 @@ pub struct BattleSnapshot {
     pub game_time: BattleField,
     pub speed: BattleField,
     pub life_points: BattleField,
-    /// Reserved for later milestones (operators/enemies/positions). Null/unknown means not read.
+    /// Operator/enemy observations. M5-3/M5-4 text-OCR feasibility spikes could not read these
+    /// fields, so the value is an explicit unresolved structure (never a stale/guessed value).
     #[serde(default)]
     pub units: Value,
     #[serde(default)]
     pub unresolved: Vec<String>,
+    /// M5-2: fraction of tracked text fields (dp, kills, speed, life_points) resolved on this
+    /// frame. This is per-frame; unknown fields are never filled from older frames.
+    #[serde(default)]
+    pub coverage: f64,
+    /// M5-1: wall-clock cost of capture + OCR + persistence for this snapshot (ms).
+    #[serde(default)]
+    pub capture_cost_ms: u64,
     /// fresh (captured for this request) or cached (no device input)
     pub source: String,
 }

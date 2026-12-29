@@ -224,6 +224,20 @@ pub struct BattleConfig {
     /// Fixed-stage deploy calibration for the first M3 vertical slice. None = deploy unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deploy_profile: Option<DeployProfile>,
+    /// M5-1 periodic snapshot interval during an explicit advance window (ms). 0 = disabled.
+    /// Default is disabled because the real period must be chosen from measured timings
+    /// (see docs/p2-m5-m6-record.md); 2000-5000ms was validated on 1-7 with the real OCR helper.
+    #[serde(default)]
+    pub sampling_ms: u64,
+    /// Safety margin (ms) that must remain in the advance budget before starting a periodic
+    /// sample; if the remaining budget is <= last_sample_cost + margin, the sample is skipped
+    /// and a sampling_gap event is recorded (pause always has priority).
+    #[serde(default = "default_battle_sampling_margin_ms")]
+    pub sampling_margin_ms: u64,
+    /// Maximum retained periodic snapshots per battle; oldest periodic rows are trimmed.
+    /// Non-periodic snapshots (action/failure/paused/event/manual) are kept.
+    #[serde(default = "default_battle_max_periodic_snapshots")]
+    pub max_periodic_snapshots: u32,
 }
 
 fn default_battle_min_conf() -> f64 { 0.8 }
@@ -232,6 +246,8 @@ fn default_battle_confirm_window_ms() -> u64 { 4000 }
 fn default_battle_input_method() -> String { "auto".into() }
 fn default_battle_action_timeout_ms() -> u64 { 5000 }
 fn default_battle_poll_ms() -> u64 { 150 }
+fn default_battle_sampling_margin_ms() -> u64 { 200 }
+fn default_battle_max_periodic_snapshots() -> u32 { 200 }
 
 impl Default for BattleConfig {
     fn default() -> Self {
@@ -243,6 +259,9 @@ impl Default for BattleConfig {
             action_timeout_ms: default_battle_action_timeout_ms(),
             poll_ms: default_battle_poll_ms(),
             deploy_profile: None,
+            sampling_ms: 0,
+            sampling_margin_ms: default_battle_sampling_margin_ms(),
+            max_periodic_snapshots: default_battle_max_periodic_snapshots(),
         }
     }
 }
@@ -269,6 +288,25 @@ pub struct DeployProfile {
     /// Minimum DP required before the action is attempted.
     #[serde(default)]
     pub min_dp: Option<i64>,
+    /// M6-5: versioned, checkable profile identity. All of these are required for a supported
+    /// session; missing/mismatched values are rejected with CALIBRATION_INVALID. The supported
+    /// matrix is intentionally narrow (1280x720, 1-7, 第二编队 12 cards, 红 as card index 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_version: Option<u32>,
+    /// Must equal battle-vision CALIBRATION_ID ("battle-calibration.v1-1280x720").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration: Option<String>,
+    /// Formation name as declared by the operator (the battle UI shows no formation name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formation: Option<String>,
+    /// Number of operator cards in this formation (12) and the 0-based card index of the
+    /// operator in the deploy card bar (红 = 0, leftmost).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_index: Option<u32>,
 }
 
 fn default_true_bool() -> bool { true }

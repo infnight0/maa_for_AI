@@ -383,10 +383,10 @@ impl Store {
         if retention_days == 0 { return Ok(json!({ "removed": 0, "removed_bytes": 0, "kept_old_protected": 0, "disabled": true })); }
         let cutoff_ms = now_millis() - retention_days as i64 * 86_400_000;
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT a.id, a.job_id, a.path, a.bytes, a.created_at, COALESCE(j.status,'') FROM artifacts a LEFT JOIN jobs j ON j.id = a.job_id")
+        let mut stmt = conn.prepare("SELECT a.id, a.job_id, a.path, a.bytes, a.created_at, COALESCE(j.status,''), COALESCE(b.state,''), b.error FROM artifacts a LEFT JOIN jobs j ON j.id = a.job_id LEFT JOIN battles b ON b.id = a.job_id")
             .map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, e.to_string()))?;
-        let rows: Vec<(String, Option<String>, String, i64, String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+        let rows: Vec<(String, Option<String>, String, i64, String, String, String, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))
             .map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, e.to_string()))?
             .flatten().collect();
         drop(stmt);
@@ -394,11 +394,16 @@ impl Store {
         let mut removed_bytes = 0i64;
         let mut kept_old = 0i64;
         let mut affected: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for (id, job_id, path, bytes, created_at, status) in rows {
+        for (id, job_id, path, bytes, created_at, status, battle_state, battle_error) in rows {
             let created_ms = chrono::DateTime::parse_from_rfc3339(&created_at).map(|d| d.timestamp_millis()).ok();
             let old = created_ms.map(|t| t < cutoff_ms).unwrap_or(false);
             if !old { continue; }
-            let protect = matches!(status.as_str(), "failed" | "needs_review" | "partial" | "running" | "queued");
+            // Battle evidence: active/unconfirmed/failed sessions keep their artifacts, and an
+            // ended session that recorded an error (e.g. pause_unconfirmed at end) is evidence too.
+            let battle_protected = matches!(battle_state.as_str(),
+                    "needs_attention" | "pause_unconfirmed" | "interrupted" | "attaching" | "paused" | "advancing" | "pausing")
+                || (battle_state == "ended" && battle_error.is_some());
+            let protect = matches!(status.as_str(), "failed" | "needs_review" | "partial" | "running" | "queued") || battle_protected;
             if protect { kept_old += 1; continue; }
             let _ = std::fs::remove_file(&path);
             let _ = conn.execute("DELETE FROM artifacts WHERE id=?1", params![id]);
@@ -602,6 +607,58 @@ impl Store {
             .map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, e.to_string()))
             .map(|o| o.and_then(|s| serde_json::from_str::<Value>(&s).ok()))
     }
+
+    /// M5-2 timeline: snapshots after `after_seq` in ascending seq order, optionally filtered by
+    /// kind. Rows are returned as stored (callers decide summary vs expanded).
+    pub fn battle_snapshots_timeline(&self, battle_id: &str, after_seq: u64, limit: usize, kind: Option<&str>) -> Result<Vec<Value>, ErrorBody> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT data FROM battle_snapshots WHERE battle_id=?1 AND seq>?2 ORDER BY seq ASC")
+            .map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, e.to_string()))?;
+        let rows: Vec<String> = stmt.query_map(params![battle_id, after_seq as i64], |r| r.get::<_, String>(0))
+            .map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, e.to_string()))?
+            .filter_map(|r| r.ok()).collect();
+        drop(stmt);
+        let mut out = Vec::new();
+        let max = limit.clamp(1, 500);
+        for raw in rows {
+            let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue; };
+            if let Some(k) = kind {
+                if v.get("kind").and_then(|x| x.as_str()) != Some(k) { continue; }
+            }
+            out.push(v);
+            if out.len() >= max { break; }
+        }
+        Ok(out)
+    }
+
+    /// M5-2 retention: keep the newest `max_periodic` periodic snapshots per battle; oldest
+    /// periodic rows are deleted. Non-periodic snapshots (action/failure/paused/event/manual)
+    /// are never trimmed here; artifact bytes follow the existing artifact retention policy
+    /// (with battle failure evidence protected).
+    pub fn battle_snapshot_trim(&self, battle_id: &str, max_periodic: u32) -> Result<usize, ErrorBody> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT snapshot_id, data FROM battle_snapshots WHERE battle_id=?1 ORDER BY seq ASC")
+            .map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, e.to_string()))?;
+        let rows: Vec<(String, String)> = stmt.query_map(params![battle_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, e.to_string()))?
+            .filter_map(|r| r.ok()).collect();
+        drop(stmt);
+        let mut periodic: Vec<String> = Vec::new();
+        for (sid, raw) in rows {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if v.get("kind").and_then(|x| x.as_str()) == Some("periodic") { periodic.push(sid); }
+            }
+        }
+        let max = max_periodic as usize;
+        if periodic.len() <= max { return Ok(0); }
+        let remove = periodic.len() - max;
+        let mut removed = 0usize;
+        for sid in periodic.into_iter().take(remove) {
+            removed += conn.execute("DELETE FROM battle_snapshots WHERE snapshot_id=?1 AND battle_id=?2", params![sid, battle_id])
+                .map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, e.to_string()))?;
+        }
+        Ok(removed)
+    }
 }
 
 use agent_protocol::util::now_millis;
@@ -647,5 +704,35 @@ mod battle_store_tests {
         assert_eq!(done["result"]["advance"]["requested_ms"], json!(1000));
         // A second insert with the same command_id must fail (idempotency key is the primary key).
         assert!(s.battle_command_begin("b1", "cmd-1", "advance", "advance:1000").is_err());
+    }
+
+    #[test]
+    fn battle_snapshot_timeline_filters_and_periodic_retention() {
+        let s = Store::open_in_memory().unwrap();
+        for i in 1..=5u64 {
+            let kind = if i % 2 == 0 { "periodic" } else if i == 5 { "failure" } else { "event" };
+            let data = json!({ "snapshot_id": format!("bs{i}"), "seq": i, "kind": kind, "dp": { "status": "resolved", "value": 10 + i } });
+            s.battle_snapshot_insert("b1", &format!("bs{i}"), i, "2026-12-29T00:00:00.000Z", &data).unwrap();
+        }
+        let all = s.battle_snapshots_timeline("b1", 0, 50, None).unwrap();
+        assert_eq!(all.len(), 5);
+        assert_eq!(all[0]["seq"], json!(1));
+        let periodic = s.battle_snapshots_timeline("b1", 0, 50, Some("periodic")).unwrap();
+        assert_eq!(periodic.len(), 2);
+        assert_eq!(periodic[0]["seq"], json!(2));
+        let after = s.battle_snapshots_timeline("b1", 3, 50, None).unwrap();
+        assert_eq!(after.iter().map(|v| v["seq"].as_u64().unwrap()).collect::<Vec<_>>(), vec![4, 5]);
+        let limited = s.battle_snapshots_timeline("b1", 0, 2, None).unwrap();
+        assert_eq!(limited.len(), 2);
+        // Keep newest 1 periodic snapshot (seq 4); seq 2 is removed; non-periodic rows stay.
+        assert_eq!(s.battle_snapshot_trim("b1", 1).unwrap(), 1);
+        let periodic = s.battle_snapshots_timeline("b1", 0, 50, Some("periodic")).unwrap();
+        assert_eq!(periodic.len(), 1);
+        assert_eq!(periodic[0]["seq"], json!(4));
+        let all = s.battle_snapshots_timeline("b1", 0, 50, None).unwrap();
+        assert_eq!(all.len(), 4);
+        assert!(all.iter().any(|v| v["kind"] == json!("failure")));
+        // A second trim is a no-op.
+        assert_eq!(s.battle_snapshot_trim("b1", 1).unwrap(), 0);
     }
 }

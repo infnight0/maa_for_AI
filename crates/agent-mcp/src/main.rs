@@ -99,6 +99,48 @@ fn tools() -> Vec<Value> {
             "wait_secs": { "type": "integer", "minimum": 0, "default": 0 }, "idempotency_key": { "type": "string" } }, "required": ["plan"], "additionalProperties": false } }));
     v.push(json!({ "name": "maa_run_roster", "description": "[UI 读取] 运行 OperBox 扫描并更新干员缓存（占用设备队列，会打开/返回界面，不消耗资源）。",
         "inputSchema": { "type": "object", "properties": { "wait_secs": { "type": "integer", "minimum": 0, "default": 0 }, "idempotency_key": { "type": "string" } }, "additionalProperties": false } }));
+    // ---- P2 battle control: thin MCP wrappers over the same local HTTP control plane. ----
+    // No tool accepts raw pixel/screen input; only semantic operator/tile/direction, plan
+    // documents and explicit advance budgets. There is no continuous auto mode.
+    v.push(json!({ "name": "maa_battle_status", "description": "只读查询手动战斗会话（P2）。action=list|status|snapshot|events|snapshots；status 不传 battle_id 时取最近活动会话。snapshot(fresh=true) 只截图/识别，不点击不滑动（需要 Execute 权限）。snapshots 是 M5 时间线：默认返回摘要+Artifact 引用，expand=true 才展开；不暴露像素坐标。",
+        "inputSchema": { "type": "object", "properties": {
+            "action": { "type": "string", "enum": ["list", "status", "snapshot", "events", "snapshots"], "default": "status" },
+            "battle_id": { "type": "string" },
+            "fresh": { "type": "boolean", "default": true },
+            "after_seq": { "type": "integer", "minimum": 0, "default": 0 },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 },
+            "kind": { "type": "string", "enum": ["session", "manual", "event", "periodic", "action", "paused", "failure"] },
+            "expand": { "type": "boolean", "default": false }
+        }, "additionalProperties": false } }));
+    v.push(json!({ "name": "maa_battle_attach", "description": "[写操作/占用设备] 接管当前已人工进入的战斗：获取设备租约，运行中先请求暂停并只有新帧确认暂停后才返回 paused。不会自动进入战斗/编队/开始行动；需守护进程 policy.allow_battle_manual=true 且部署标定通过校验。",
+        "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false } }));
+    v.push(json!({ "name": "maa_battle_advance", "description": "[写操作] 显式推进一个时间预算：解除暂停→在窗口内执行已排队的语义动作与 battle-plan.v1 规则→到点/提前暂停/失败时请求暂停并等新帧确认。必须显式传入 budget_ms 与幂等 command_id；不会连续自动运行，失败不自动重试/恢复。",
+        "inputSchema": { "type": "object", "properties": {
+            "battle_id": { "type": "string" },
+            "budget_ms": { "type": "integer", "minimum": 1, "maximum": 60000 },
+            "command_id": { "type": "string", "minLength": 1, "maxLength": 200 }
+        }, "required": ["budget_ms", "command_id"], "additionalProperties": false } }));
+    v.push(json!({ "name": "maa_battle_deploy", "description": "[写操作/排队] 提交语义部署 deploy(operator/tile/direction)。暂停中只排队并返回 ADVANCE_REQUIRED，不发送地图点击；需随后显式 maa_battle_advance。只接受当前 battle.deploy_profile 标定的干员/地图格/方向，不接受像素坐标或原始输入。",
+        "inputSchema": { "type": "object", "properties": {
+            "battle_id": { "type": "string" },
+            "operator": { "type": "string" },
+            "tile": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 63 }, "minItems": 2, "maxItems": 2, "description": "地图格子 [x, y]（语义格，不是屏幕像素）" },
+            "direction": { "type": "string", "enum": ["left", "right", "up", "down"] },
+            "command_id": { "type": "string", "minLength": 1, "maxLength": 200 }
+        }, "required": ["operator", "tile", "direction", "command_id"], "additionalProperties": false } }));
+    v.push(json!({ "name": "maa_battle_plan", "description": "[写操作/仅暂停] 设置/替换/取消绑定到战斗会话的 battle-plan.v1 规则计划（仅 paused+pause_verified 可用；推进中拒绝）。设置计划不会启动推进；规则只在显式 maa_battle_advance 窗口内求值。plan=null 或 cancel=true 取消计划。预检失败返回 PLAN_REJECTED/CAPABILITY_UNAVAILABLE，不暴露坐标。",
+        "inputSchema": { "type": "object", "properties": {
+            "battle_id": { "type": "string" },
+            "plan": { "type": ["object", "null"], "description": "battle-plan.v1 对象；null 表示取消计划" },
+            "cancel": { "type": "boolean", "default": false },
+            "command_id": { "type": "string", "minLength": 1, "maxLength": 200 }
+        }, "additionalProperties": false } }));
+    v.push(json!({ "name": "maa_battle_pause", "description": "[写操作] 请求暂停（幂等）。已暂停时只读核对不点击；推进中为提前暂停，等新帧确认后返回。",
+        "inputSchema": { "type": "object", "properties": { "battle_id": { "type": "string" } }, "additionalProperties": false } }));
+    v.push(json!({ "name": "maa_battle_ack", "description": "[写操作] 显式确认 needs_attention/pause_unconfirmed：只有新帧确认暂停后才回到 paused，不会自动恢复推进或重试动作。",
+        "inputSchema": { "type": "object", "properties": { "battle_id": { "type": "string" } }, "additionalProperties": false } }));
+    v.push(json!({ "name": "maa_battle_end", "description": "[写操作] 结束战斗会话并释放设备租约；会记录最终帧是否确认暂停，无法确认时在结果/错误中可见，不静默忽略。",
+        "inputSchema": { "type": "object", "properties": { "battle_id": { "type": "string" } }, "additionalProperties": false } }));
     v
 }
 
@@ -183,6 +225,101 @@ fn call_tool(home: &std::path::Path, name: &str, args: &Value) -> Result<Value, 
             let job = wait_job(&c, &job.job_id, wait)?;
             Ok(serde_json::to_value(job).unwrap_or_default())
         }
+        "maa_battle_status" => {
+            let mut c = c;
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("status");
+            match action {
+                "list" => ok_data(serde_json::to_value(c.get("/v1/battles", Scope::Read)?).unwrap_or_default()),
+                "status" => {
+                    let id = battle_id_for(&c, args)?;
+                    ok_data(serde_json::to_value(c.get(&format!("/v1/battles/{}", enc(&id)), Scope::Read)?).unwrap_or_default())
+                }
+                "snapshot" => {
+                    let id = battle_id_for(&c, args)?;
+                    let fresh = args.get("fresh").and_then(|v| v.as_bool()).unwrap_or(true);
+                    c.timeout = Duration::from_secs(60);
+                    ok_data(serde_json::to_value(c.post(&format!("/v1/battles/{}/snapshot", enc(&id)), Scope::Execute, Some(&json!({ "fresh": fresh })))?).unwrap_or_default())
+                }
+                "events" => {
+                    let id = battle_id_for(&c, args)?;
+                    let after = args.get("after_seq").and_then(|v| v.as_u64()).unwrap_or(0);
+                    ok_data(serde_json::to_value(c.get(&format!("/v1/battles/{}/events?after_seq={after}", enc(&id)), Scope::Read)?).unwrap_or_default())
+                }
+                "snapshots" => {
+                    let id = battle_id_for(&c, args)?;
+                    let after = args.get("after_seq").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50).clamp(1, 200);
+                    let expand = args.get("expand").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let mut path = format!("/v1/battles/{}/snapshots?after_seq={after}&limit={limit}&expand={expand}", enc(&id));
+                    if let Some(k) = args.get("kind").and_then(|v| v.as_str()) { path.push_str(&format!("&kind={}", enc(k))); }
+                    ok_data(serde_json::to_value(c.get(&path, Scope::Read)?).unwrap_or_default())
+                }
+                other => Err(ErrorBody::new(codes::INVALID_PARAMS, format!("maa_battle_status.action 不支持 {other}（list/status/snapshot/events/snapshots）"))),
+            }
+        }
+        "maa_battle_attach" => {
+            let mut c = c;
+            c.timeout = Duration::from_secs(120);
+            ok_data(serde_json::to_value(c.post("/v1/battles", Scope::Execute, Some(&json!({})))?).unwrap_or_default())
+        }
+        "maa_battle_advance" => {
+            let mut c = c;
+            let id = battle_id_for(&c, args)?;
+            let budget = args.get("budget_ms").and_then(|v| v.as_u64()).ok_or_else(|| ErrorBody::new(codes::INVALID_PARAMS, "maa_battle_advance 需要正整数 budget_ms"))?;
+            if budget == 0 { return Err(ErrorBody::new(codes::INVALID_PARAMS, "budget_ms 必须 > 0（显式推进预算）")); }
+            let command_id = args.get("command_id").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()).ok_or_else(|| ErrorBody::new(codes::INVALID_PARAMS, "maa_battle_advance 需要非空 command_id（幂等）"))?;
+            c.timeout = Duration::from_millis(budget.min(600_000) + 120_000);
+            ok_data(serde_json::to_value(c.post(&format!("/v1/battles/{}/advance", enc(&id)), Scope::Execute, Some(&json!({ "budget_ms": budget, "command_id": command_id })))?).unwrap_or_default())
+        }
+        "maa_battle_deploy" => {
+            let c = c;
+            let id = battle_id_for(&c, args)?;
+            let operator = args.get("operator").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()).ok_or_else(|| ErrorBody::new(codes::INVALID_PARAMS, "maa_battle_deploy 需要 operator"))?;
+            let tile = args.get("tile").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_i64()).collect::<Vec<_>>()).unwrap_or_default();
+            if tile.len() != 2 { return Err(ErrorBody::new(codes::INVALID_PARAMS, "tile 必须是 [x, y] 两个 0..63 的整数地图格（语义坐标，不是像素）")); }
+            if tile.iter().any(|v| !(0..64).contains(v)) { return Err(ErrorBody::new(codes::INVALID_PARAMS, "tile 坐标必须在 0..63")); }
+            let direction = args.get("direction").and_then(|v| v.as_str()).filter(|d| ["left", "right", "up", "down"].contains(d)).ok_or_else(|| ErrorBody::new(codes::INVALID_PARAMS, "direction 必须是 left/right/up/down"))?;
+            let command_id = args.get("command_id").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()).ok_or_else(|| ErrorBody::new(codes::INVALID_PARAMS, "maa_battle_deploy 需要非空 command_id（幂等）"))?;
+            let body = json!({ "type": "deploy", "operator": operator, "tile": [tile[0], tile[1]], "direction": direction, "command_id": command_id });
+            ok_data(serde_json::to_value(c.post(&format!("/v1/battles/{}/actions", enc(&id)), Scope::Execute, Some(&body))? ).unwrap_or_default())
+        }
+        "maa_battle_plan" => {
+            let c = c;
+            let id = battle_id_for(&c, args)?;
+            let cancel = args.get("cancel").and_then(|v| v.as_bool()).unwrap_or(false);
+            let plan_arg = args.get("plan");
+            let plan_value = if cancel {
+                if plan_arg.map(|v| !v.is_null()).unwrap_or(false) {
+                    return Err(ErrorBody::new(codes::INVALID_PARAMS, "cancel=true 与 plan 不能同时提供"));
+                }
+                json!(null)
+            } else if let Some(p) = plan_arg {
+                if p.is_object() || p.is_null() { p.clone() } else { return Err(ErrorBody::new(codes::INVALID_PARAMS, "plan 必须是 battle-plan.v1 JSON 对象，或 null/cancel=true 取消")); }
+            } else {
+                return Err(ErrorBody::new(codes::INVALID_PARAMS, "maa_battle_plan 需要 plan 对象，或用 plan=null / cancel=true 取消"));
+            };
+            let mut body = json!({ "plan": plan_value });
+            if let Some(cid) = args.get("command_id").and_then(|v| v.as_str()) { body["command_id"] = json!(cid); }
+            ok_data(serde_json::to_value(c.post(&format!("/v1/battles/{}/plan", enc(&id)), Scope::Execute, Some(&body))? ).unwrap_or_default())
+        }
+        "maa_battle_pause" => {
+            let mut c = c;
+            let id = battle_id_for(&c, args)?;
+            c.timeout = Duration::from_secs(60);
+            ok_data(serde_json::to_value(c.post(&format!("/v1/battles/{}/pause", enc(&id)), Scope::Execute, Some(&json!({})))? ).unwrap_or_default())
+        }
+        "maa_battle_ack" => {
+            let mut c = c;
+            let id = battle_id_for(&c, args)?;
+            c.timeout = Duration::from_secs(60);
+            ok_data(serde_json::to_value(c.post(&format!("/v1/battles/{}/acknowledge", enc(&id)), Scope::Execute, Some(&json!({})))? ).unwrap_or_default())
+        }
+        "maa_battle_end" => {
+            let mut c = c;
+            let id = battle_id_for(&c, args)?;
+            c.timeout = Duration::from_secs(60);
+            ok_data(serde_json::to_value(c.post(&format!("/v1/battles/{}/end", enc(&id)), Scope::Execute, Some(&json!({})))? ).unwrap_or_default())
+        }
         other => Err(ErrorBody::new(codes::NOT_FOUND, format!("未知工具 `{other}`"))),
     }
 }
@@ -198,6 +335,24 @@ fn dec(s: &str) -> String {
         out.push(b[i]); i += 1;
     }
     String::from_utf8_lossy(&out).to_string()
+}
+
+/// Resolve an explicit battle_id, or the active session, or the most recent session. Never
+/// creates a session or touches the device.
+fn battle_id_for(c: &AgentClient, args: &Value) -> Result<String, ErrorBody> {
+    if let Some(id) = args.get("battle_id").and_then(|v| v.as_str()) {
+        if !id.trim().is_empty() { return Ok(id.to_string()); }
+    }
+    let env = c.get("/v1/battles", Scope::Read)?;
+    if !env.ok { return Err(env.error.unwrap_or_else(|| ErrorBody::new(codes::INTERNAL_ERROR, "battles 列表失败"))); }
+    let items = env.data.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    if let Some(active) = items.iter().find(|v| v.get("active").and_then(|x| x.as_bool()).unwrap_or(false)) {
+        if let Some(id) = active.get("battle_id").and_then(|v| v.as_str()) { return Ok(id.to_string()); }
+    }
+    if let Some(first) = items.first() {
+        if let Some(id) = first.get("battle_id").and_then(|v| v.as_str()) { return Ok(id.to_string()); }
+    }
+    Err(ErrorBody::new(codes::NOT_FOUND, "没有战斗会话；先人工进入一场战斗，再用 maa_battle_attach 接管").hint("MCP 工具不会自动进入战斗、编队或开始行动"))
 }
 
 fn enc(s: &str) -> String {
@@ -227,3 +382,35 @@ fn wait_job(c: &AgentClient, id: &str, wait_secs: u64) -> Result<JobView, ErrorB
 
 #[allow(dead_code)]
 fn _unused(s: &str) -> String { dec(s) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn battle_tools_are_thin_and_hide_raw_input() {
+        let list = tools();
+        let names: Vec<&str> = list.iter().filter_map(|t| t["name"].as_str()).collect();
+        for expected in ["maa_battle_status", "maa_battle_attach", "maa_battle_advance", "maa_battle_deploy", "maa_battle_plan", "maa_battle_pause", "maa_battle_ack", "maa_battle_end"] {
+            assert!(names.contains(&expected), "missing tool {expected}");
+        }
+        let all = serde_json::to_string(&list).unwrap();
+        for forbidden in ["card_px", "tile_px", "direction_px", "confirm_px"] {
+            assert!(!all.contains(forbidden), "schema must not expose {forbidden}");
+        }
+        let quote_x = format!("\"{}\"", "x");
+        let quote_y = format!("\"{}\"", "y");
+        assert!(!all.contains(&quote_x) && !all.contains(&quote_y), "no raw x/y pixel arguments in tool schemas");
+        let deploy = list.iter().find(|t| t["name"] == json!("maa_battle_deploy")).unwrap();
+        let props = deploy["inputSchema"]["properties"].as_object().unwrap();
+        for k in ["battle_id", "operator", "tile", "direction", "command_id"] { assert!(props.contains_key(k), "deploy missing {k}"); }
+        assert!(!props.contains_key("x") && !props.contains_key("y"));
+        let advance = list.iter().find(|t| t["name"] == json!("maa_battle_advance")).unwrap();
+        assert!(advance["description"].as_str().unwrap().contains("显式"));
+        assert_eq!(advance["inputSchema"]["required"], json!(["budget_ms", "command_id"]));
+        // All battle tools refuse unknown properties (thin, closed schemas).
+        for t in list.iter().filter(|t| t["name"].as_str().unwrap_or("").starts_with("maa_battle_")) {
+            assert_eq!(t["inputSchema"]["additionalProperties"], json!(false), "{} must be closed", t["name"]);
+        }
+    }
+}
