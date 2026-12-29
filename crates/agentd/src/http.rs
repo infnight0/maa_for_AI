@@ -306,7 +306,7 @@ fn handle(daemon: &Arc<Daemon>, auth: &AuthConfig, req: &HttpRequest) -> HttpRes
                 Err(e) => HttpResponse::err(e),
             }
         }
-        ("GET", p) if p.starts_with("/v1/battles/") && !p.ends_with('/') && !p.ends_with("/snapshot") && !p.ends_with("/advance") && !p.ends_with("/pause") && !p.ends_with("/actions") && !p.ends_with("/end") && !p.ends_with("/acknowledge") => {
+        ("GET", p) if p.starts_with("/v1/battles/") && !p.ends_with('/') && !p.ends_with("/snapshot") && !p.ends_with("/advance") && !p.ends_with("/pause") && !p.ends_with("/actions") && !p.ends_with("/plan") && !p.ends_with("/end") && !p.ends_with("/acknowledge") => {
             let id = p.trim_start_matches("/v1/battles/");
             match daemon.store.battle_row(id) {
                 Ok(Some(v)) => HttpResponse::ok(v),
@@ -352,6 +352,29 @@ fn handle(daemon: &Arc<Daemon>, auth: &AuthConfig, req: &HttpRequest) -> HttpRes
             };
             let action = body_json.clone();
             match battle::call(daemon, |reply| BattleRequest::Action { battle_id: id, action, command_id, reply }, Duration::from_secs(30)) {
+                Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(e),
+            }
+        }
+        ("POST", p) if p.starts_with("/v1/battles/") && p.ends_with("/plan") => {
+            if let Some(r) = need(2) { return r; }
+            let id = p.trim_start_matches("/v1/battles/").trim_end_matches("/plan").trim_end_matches('/').to_string();
+            if !body_json.is_object() {
+                return HttpResponse::err(ErrorBody::new(codes::INVALID_PARAMS, "plan 请求体必须是 JSON 对象：{\"plan\": {...}} 设置计划，{\"plan\": null} 或 {\"cancel\": true} 取消计划"));
+            }
+            let cancel = body_json.get("cancel").and_then(|v| v.as_bool()).unwrap_or(false);
+            let plan_value = body_json.get("plan");
+            let plan = if cancel {
+                if plan_value.map(|v| !v.is_null()).unwrap_or(false) {
+                    return HttpResponse::err(ErrorBody::new(codes::INVALID_PARAMS, "cancel=true 与 plan 不能同时提供"));
+                }
+                None
+            } else if let Some(pv) = plan_value {
+                if pv.is_null() { None } else { Some(pv.clone()) }
+            } else {
+                return HttpResponse::err(ErrorBody::new(codes::INVALID_PARAMS, "plan 需要 \"plan\" 对象，或用 \"plan\": null / \"cancel\": true 取消"));
+            };
+            let command_id = body_json.get("command_id").and_then(|v| v.as_str()).map(|s| s.to_string());
+            match battle::call(daemon, |reply| BattleRequest::SetPlan { battle_id: id, plan, command_id, reply }, Duration::from_secs(30)) {
                 Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(e),
             }
         }
@@ -469,6 +492,7 @@ pub fn build_capabilities(daemon: &Daemon) -> Value {
                 "POST /v1/battles", "GET /v1/battles", "GET /v1/battles/{id}",
                 "POST /v1/battles/{id}/snapshot", "POST /v1/battles/{id}/advance",
                 "POST /v1/battles/{id}/pause", "POST /v1/battles/{id}/actions",
+                "POST /v1/battles/{id}/plan",
                 "POST /v1/battles/{id}/acknowledge", "POST /v1/battles/{id}/end",
                 "GET /v1/battles/{id}/events"
             ],
@@ -476,13 +500,30 @@ pub fn build_capabilities(daemon: &Daemon) -> Value {
             "deploy_profile": daemon.config.battle.deploy_profile.as_ref().map(|p| json!({
                 "stage": p.stage, "operator": p.operator, "tile": p.tile, "direction": p.direction
             })),
+            "plan": {
+                "endpoint": "POST /v1/battles/{id}/plan",
+                "set_example": { "plan": { "schema": "battle-plan.v1", "rules": [] }, "command_id": "optional-idempotency-key" },
+                "clear": [ { "plan": null }, { "cancel": true } ],
+                "only_when": "paused + pause_verified; rejected while advancing",
+                "starts_advance": false,
+                "evaluation": "explicit_advance_only",
+                "continuous_auto": false,
+                "runtime_conditions": battle_runtime::plan::RUNTIME_CONDITIONS,
+                "runtime_actions": battle_runtime::plan::RUNTIME_ACTIONS,
+                "time_base": "cumulative unpaused runtime active_ms since plan activation (low precision; not game time)",
+                "max_fires_default": 1,
+                "once_semantics": "once=true is shorthand for max_fires=1; exhausted rules never re-fire",
+                "required_semantics": "required rule with deadline_ms that reached deadline with zero fires fails the window (TRIGGER_TIMEOUT) after pausing first",
+                "on_failure": "any action failure or required timeout stops further rules, requests pause, confirms pause, then needs_attention; no auto retry/resume",
+            },
             "raw_click_exposed": false,
             "errors": [
                 "BATTLE_SESSION_ACTIVE", "BATTLE_NOT_PAUSED", "PAUSE_UNAVAILABLE", "PAUSE_UNCONFIRMED",
                 "ADVANCE_REQUIRED", "ADVANCE_TOO_LONG", "CONTROL_BUSY", "OBSERVATION_LOST",
-                "ACTION_NOT_VERIFIED", "TRIGGER_TIMEOUT", "BATTLE_ALREADY_ENDED", "PRECONDITION_FAILED"
+                "ACTION_NOT_VERIFIED", "TRIGGER_TIMEOUT", "BATTLE_ALREADY_ENDED", "PRECONDITION_FAILED",
+                "PLAN_REJECTED", "CAPABILITY_UNAVAILABLE"
             ],
-            "note": "低层截图/点击/滑动只在 agentd/core-host 内部使用；AI 只提交语义动作（operator/tile/direction）。动作在 advance 窗口内执行并逐步验证"
+            "note": "低层截图/点击/滑动只在 agentd/core-host 内部使用；AI 只提交语义动作（operator/tile/direction）与 battle-plan.v1 规则。动作在 advance 窗口内执行并逐步验证；M4 规则只在显式 advance 窗口内求值，连续自动模式未启用"
         },
         "knowledge": daemon.knowledge.status(),
     })

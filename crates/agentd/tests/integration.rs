@@ -522,3 +522,30 @@ fn artifact_retention_protects_failure_evidence() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn battle_plan_endpoint_wiring_and_capabilities() {
+    let env = TestEnv::new("normal", |c, _| { c.policy.allow_battle_manual = true; });
+    let caps = env.client.get("/v1/capabilities", Scope::Read).unwrap();
+    assert_eq!(caps.data["battle"]["plan"]["evaluation"], json!("explicit_advance_only"));
+    assert_eq!(caps.data["battle"]["plan"]["continuous_auto"], json!(false));
+    assert!(caps.data["battle"]["endpoints"].to_string().contains("/plan"));
+    assert!(caps.data["battle"]["errors"].to_string().contains("PLAN_REJECTED"));
+    agentd::battle::start_actor(env.daemon.clone());
+    // Malformed /plan body is rejected before reaching the actor.
+    let e = env.client.post("/v1/battles/b_nope/plan", Scope::Execute, Some(&json!({}))).unwrap();
+    assert!(!e.ok);
+    assert_eq!(e.error.unwrap().code, codes::INVALID_PARAMS);
+    let plan = json!({ "schema": "battle-plan.v1", "rules": [ { "id": "r", "when": { "dp_gte": 1 },
+        "do": { "type": "deploy", "operator": "红", "tile": [6, 5], "direction": "right" }, "once": true } ] });
+    // A syntactically valid plan for an unknown battle is NOT_FOUND (no session is created implicitly).
+    let e = env.client.post("/v1/battles/b_nope/plan", Scope::Execute, Some(&json!({ "plan": plan }))).unwrap();
+    assert!(!e.ok);
+    assert_eq!(e.error.unwrap().code, codes::NOT_FOUND);
+    // Read scope cannot set a plan.
+    let mut ro = env.client.clone();
+    ro.auth.execute = env.client.auth.read.clone();
+    let e = ro.post("/v1/battles/b_nope/plan", Scope::Execute, Some(&json!({ "plan": plan }))).unwrap();
+    assert!(!e.ok);
+    assert_eq!(e.error.unwrap().code, codes::FORBIDDEN);
+}

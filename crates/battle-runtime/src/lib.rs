@@ -6,6 +6,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+/// M4 runtime plan model: capability precheck and deterministic rule evaluation (no I/O).
+pub mod plan;
+
 pub const SUPPORTED_CONDITIONS: &[&str] = &[
     "dp_gte", "kills_gte", "elapsed_ms_gte", "wave_gte", "unit_ready",
     "unit_hp_ratio_lt", "unit_hp_ratio_gt", "unit_skill_ready", "unit_redeploy_ms_lte", "action_completed",
@@ -159,7 +162,7 @@ pub fn capabilities() -> Value {
         "arbitrary_code": false,
         "url_fetch": false,
         "device_wired": true,
-        "note": "P2 手动模式 M0-M3：离线计划校验与状态机由 agentd BattleManager 接入真实截图/OCR/低层输入；规则自动模式(M4)未实现"
+        "note": "P2 手动模式 M0-M4：离线计划校验、状态机与规则求值模型；agentd 在显式 advance 窗口内求值 battle-plan.v1（M4），连续自动模式未启用"
     })
 }
 

@@ -167,7 +167,7 @@ maa-agent [--home DIR] [--pretty] <command>
 
 状态取值：`queued` / `running` / `succeeded` / `partial` / `failed` / `cancelled` / `interrupted` / `needs_review`。
 
-## 手动战斗（P2，M0–M3 纵切）
+## 手动战斗（P2，M0–M4）
 
 交互式接管一场**已人工进入**的战斗；默认关闭（`policy.allow_battle_manual=false`），不会自动进场、编队或连续运行。
 
@@ -175,6 +175,12 @@ maa-agent [--home DIR] [--pretty] <command>
 - `battle snapshot [--cached]`：只读取得新鲜快照（不改变推进状态）；承诺字段为 `mode`、`pause_verified`、`dp`、`kills`、可见时的 `speed`/`life_points`，读不到即 `unresolved`（战斗界面没有游戏内时钟，`game_time` 恒为 unresolved）。
 - `battle deploy --operator ... --tile ... --direction ...`：语义动作，暂停中**只排队**并返回 `ADVANCE_REQUIRED`，不发送地面点击；随下一次 `advance` 窗口执行（首版只支持 `battle.deploy_profile` 里标定的一个 1-7 干员/格子/方向）。
 - `battle advance --budget-ms N --command-id ID`：解除暂停、按预算运行（窗口内执行已排队动作并逐步验证）、预算到点或提前暂停时点击暂停并等新帧确认后再返回；调用方断开仍会在预算结束时自动暂停。报告含 `requested_ms/wall_ms/observed_game_ms/overshoot_ms/pause_verified/time_precision` 与动作步骤。任何动作验证失败都会停止后续步骤、请求暂停并进入 `needs_attention`/`ACTION_NOT_VERIFIED`，不自动重试已发出的点击。
+- `battle plan --file plan.json [--command-id ID]`（HTTP `POST /v1/battles/{id}/plan`，请求体 `{"plan": {...}}`）：仅在已确认暂停（`paused` + `pause_verified`）时可设置/替换 `battle-plan.v1` 计划；推进中返回 `CONTROL_BUSY`，其他非暂停状态返回 `BATTLE_NOT_PAUSED`。设置计划**不会**启动推进；`{"plan": null}` 或 `{"cancel": true}`（CLI `battle clear-plan`）显式取消计划。响应含 `plan_version`、`plan_hash` 与预检结果 `precheck`（每条规则 `supported/reasons`）；`command_id` 可选用于幂等。schema 无效或引用不存在规则返回 `PLAN_REJECTED`，当前能力/标定不支持返回 `CAPABILITY_UNAVAILABLE`，预检失败不改变计划版本。
+- M4 规则求值：只在显式 `advance` 窗口内按“最新截图 → 识别 → 决策”循环求值，一次最多一个动作在途；不提供连续自动模式（`AutoRunning` 未启用）。
+  - 条件白名单：`dp_gte`、`kills_gte`、`elapsed_ms_gte`、`action_completed`（只能引用同一计划内的规则 id），可用 `all`/`any`/`not` 组合；三值逻辑，未知读数不触发且 `not(unknown)` 仍为未知。`wave_gte`、`unit_*` 条件与 `skill`/`retreat`/`set_speed` 动作在预检返回 `CAPABILITY_UNAVAILABLE` 并逐条给出原因。
+  - 动作白名单：`deploy`，参数必须与 `battle.deploy_profile`（当前 1-7 的“红/`[6,5]`/right”）一致；像素坐标仍只在守护进程内部，预检/计划/响应都不返回像素。
+  - 时间基准：`deadline_ms`、`cooldown_ms`、`max_fires`、`once`、`required` 均基于“计划生效后累计未暂停运行活动时间 `active_ms`”（暂停时间不计入；是低精度运行时活动时钟，不是游戏内时间）。`max_fires` 默认 1，`once=true` 等价于 `max_fires=1`；触发时计数，验证成功后进入冷却/耗尽，耗尽规则不会因费用回落再升高而重复触发。`required` 规则在 `deadline_ms` 到期仍未触发时，先停止后续规则并请求/确认暂停，再返回 `TRIGGER_TIMEOUT` 进入 `needs_attention`；可选规则到期只记录 `not_triggered`。动作任何一步验证失败（方向界面未确认、落地后费用未变化、执行前费用复核不足等）都会先暂停确认再返回 `ACTION_NOT_VERIFIED`，计划 halted，不重试已发出的拖拽。
+  - 每次 `advance` 报告含 `advance.plan`（`active_ms` 与各规则 `status/fires/trigger_count/unknown_count/expire_count/false_count/blocked_count` 等），事件中记录 `plan_set/plan_rejected/plan_cleared/plan_rule_fired/plan_rule_completed/plan_rule_timeout/plan_action_failed/plan_rules_summary`。
 - `battle pause`（幂等，推进中可提前暂停）、`battle ack`（`needs_attention`/`pause_unconfirmed` 下在画面确认暂停后恢复）、`battle end`（记录最终暂停事实后释放租约）、`battle events`。
 - 会话初始/修改型命令都受状态机约束，`command_id` 幂等（重复 advance 返回原报告，不重复推进/点击）；普通任务与战斗会话共享真正的 `DeviceLease`，互斥使用设备。
 - 配置示例（`config/agentd.json`）：
@@ -196,7 +202,9 @@ maa-agent [--home DIR] [--pretty] <command>
 }
 ```
 
-标定是固定 1280×720、固定编队/卡片布局的**首版范围**（12 张卡片时红在首位 [65,650]），不是通用选人。底层截图/点击/滑动只在 core-host 与 agentd 内部使用，不向 AI 暴露像素坐标；战斗观察与推进实现记录见 [docs/p2-spike.md](docs/p2-spike.md)。
+标定是固定 1280×720、固定编队/卡片布局的**首版范围**（12 张卡片时红在首位 [65,650]），不是通用选人。底层截图/点击/滑动只在 core-host 与 agentd 内部使用，不向 AI 暴露像素坐标；M0–M3 战斗观察与推进实现记录见 [docs/p2-spike.md](docs/p2-spike.md)，M4 规则计划实现与 1-7 实机验证见 [docs/p2-m4-record.md](docs/p2-m4-record.md)。
+
+M5–M6（周期快照与局面深度、MCP 与上线收口）尚未实现；M4 的规则计划已实现并只在显式推进窗口内求值（连续自动模式默认关闭且未启用）。后续任务、能力门控和验收见 [P2 手动战斗实现规划](docs/p2-manual-battle-plan.md)。
 
 | 场景 | 结果 |
 | --- | --- |
@@ -335,14 +343,16 @@ crates/core-host         maa-core-host：唯一加载 MaaCore 的进程（C ABI�
 crates/agentd            守护进程：SQLite、worker、工作流、Windows OCR、HTTP API
 crates/agent-cli         maa-agent：setup / doctor / status / info / run / job / artifact / daemon 等
 crates/agent-mcp         maa-mcp：stdio MCP 工具适配
-crates/battle-runtime    battle-plan.v1 校验与暂停/推进状态机（实验，未接设备）
+crates/battle-runtime    手动战斗状态机、battle-plan.v1 校验与命令门控
+crates/battle-vision     1280×720 战斗画面文本/关键词识别与夹具（当前 1-7 标定）
 crates/test-core-host    离线集成测试用的协议级替身与 fake MuMuManager
-scripts/ocr.ps1          Windows OCR 助手（内嵌到 agentd，并在 setup 时写出）
+scripts/ocr.ps1          主界面 Windows OCR 助手（内嵌到 agentd，并在 setup 时写出）
+scripts/ocr_server.ps1   战斗用常驻 OCR 助手（按行 JSON 协议）
 ```
 
 依赖方向：CLI / MCP → 本地 HTTP 控制面（agentd）→ `CoreExecutor` → core-host → MaaCore。控制面与工作流不依赖 `maa-cli` 的 crate 或 `maa-core` 包装类型。
 
-P2 手动战斗的实现顺序、接口和验收见 [P2 手动战斗实现规划](docs/p2-manual-battle-plan.md)。
+P2 手动战斗的当前状态、剩余任务（M4-5、M5–M6）与验收见 [P2 手动战斗实现规划](docs/p2-manual-battle-plan.md)。
 
 ## 已知限制
 
@@ -350,7 +360,8 @@ P2 手动战斗的实现顺序、接口和验收见 [P2 手动战斗实现规划
 - **观察范围**：仅读取屏幕类型、主界面理智与 UID；未实现仓库（Depot）等其他读取器。
 - **真机验收范围**：仓库内的离线 mock 集成测试覆盖较完整，但 `daily` 全步骤、`recruit`、非 dry-run 的 `copilot`、真实超时/崩溃恢复、设备提供者的实际启停，以及 WebGPU / DirectML 后端尚未在真实设备上完整验收。请从只读操作和低风险任务开始。
 - **MaaCore 行为**：`StartUp` 在某些活动页面可能卡住并最终失败；部分版本中即使回调成功也可能停留在非目标账号。固定账号部署应配置 `expected_account_uid`。教程关不适合自动作战。
-- **未实现**：原始点击与任意脚本、审批令牌工作流、更新/回滚工作流、日志保留期清理、敏感字段遮罩、跨版本 Core 契约测试矩阵、性能基准。
+- **未实现**：对外原始点击与任意脚本、审批令牌工作流、更新/回滚工作流、日志保留期清理、敏感字段遮罩、跨版本 Core 契约测试矩阵、性能基准。
+- **P2 手动战斗**：已完成 M0–M4（1-7、固定标定、单个部署动作、显式 advance 窗口内的规则计划）；M5 周期快照与敌人/血量识别、M6 MCP 与完整故障演练尚未实现，任务清单见 [P2 手动战斗实现规划](docs/p2-manual-battle-plan.md)。
 - `setup --preset` 目前只记录取值，不改变工作流集合；`--portable` 只影响 `MAA_HOME` 的选择。
 - `status` 中的实际 OCR 后端信息来自 Core 日志观察；Core 懒加载 OCR 时可能出现 `verified=false`，此时不应视为已验证。
 - Wiki 快照不内置数据，需要自行导入；远程 Copilot 作业依赖 `curl.exe` 与网络。

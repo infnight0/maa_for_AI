@@ -98,6 +98,19 @@ enum BattleCmd {
         #[arg(long)] direction: String,
         #[arg(long)] command_id: String,
     },
+    /// 在已确认暂停时设置/替换 battle-plan.v1 规则计划（不会启动推进；规则只在 advance 窗口内求值）
+    Plan {
+        id: Option<String>,
+        /// 规则计划 JSON 文件路径
+        #[arg(long)] file: PathBuf,
+        /// 可选幂等键；重复提交同一计划返回原结果，不重复替换
+        #[arg(long)] command_id: Option<String>,
+    },
+    /// 取消当前规则计划（暂停时可用；不会结束会话）
+    ClearPlan {
+        id: Option<String>,
+        #[arg(long)] command_id: Option<String>,
+    },
     /// 显式确认 needs_attention/pause_unconfirmed（需要画面确认暂停）
     Ack { id: Option<String> },
     /// 结束会话并释放设备
@@ -458,8 +471,17 @@ fn dispatch(cli: &Cli, home: &std::path::Path) -> Result<Value, ErrorBody> {
             let raw = std::fs::read_to_string(file).map_err(|e| ErrorBody::new(codes::INVALID_PARAMS, format!("无法读取 {}: {e}", file.display())))?;
             let plan: Value = serde_json::from_str(&raw).map_err(|e| ErrorBody::new(codes::INVALID_PARAMS, format!("JSON 解析失败: {e}")))?;
             let report = battle_runtime::validate_plan(&plan);
+            // Offline M4 capability precheck: no session calibration is available here, so deploy
+            // rules are reported as needing a calibrated session profile; the /plan endpoint runs
+            // the same precheck with the daemon's current battle.deploy_profile.
+            let precheck = battle_runtime::plan::precheck_plan(&plan, &battle_runtime::plan::RuntimeCapabilities::default());
             let sim = battle_runtime::self_test_report();
-            Ok(json!({ "validation": report, "state_machine_self_test": sim }))
+            Ok(json!({
+                "validation": report,
+                "m4_precheck_offline": precheck,
+                "m4_precheck_note": "离线预检没有会话标定：deploy 规则会因无可用标定被标记；POST /v1/battles/{id}/plan 会用当前 battle.deploy_profile 重新预检",
+                "state_machine_self_test": sim,
+            }))
         }
         Command::Battle(a) => battle_command(&c(home)?, &a.cmd),
     }
@@ -528,6 +550,26 @@ fn battle_command(c: &AgentClient, cmd: &BattleCmd) -> Result<Value, ErrorBody> 
                 "type": "deploy", "operator": operator, "tile": [parts[0], parts[1]], "direction": direction, "command_id": command_id
             })))?;
             if !env.ok { return Err(env.error.unwrap_or_else(|| ErrorBody::new(codes::INTERNAL_ERROR, "actions 失败"))); }
+            Ok(env.data)
+        }
+        BattleCmd::Plan { id, file, command_id } => {
+            let id = battle_id(&c, id.as_deref())?;
+            let raw = std::fs::read_to_string(file).map_err(|e| ErrorBody::new(codes::INVALID_PARAMS, format!("无法读取计划文件 {}: {e}", file.display())))?;
+            let plan: Value = serde_json::from_str(&raw).map_err(|e| ErrorBody::new(codes::INVALID_PARAMS, format!("计划 JSON 解析失败: {e}")))?;
+            let mut body = json!({ "plan": plan });
+            if let Some(cid) = command_id { body["command_id"] = json!(cid); }
+            c.timeout = Duration::from_secs(30);
+            let env = c.post(&format!("/v1/battles/{id}/plan"), Scope::Execute, Some(&body))?;
+            if !env.ok { return Err(env.error.unwrap_or_else(|| ErrorBody::new(codes::INTERNAL_ERROR, "plan 设置失败"))); }
+            Ok(env.data)
+        }
+        BattleCmd::ClearPlan { id, command_id } => {
+            let id = battle_id(&c, id.as_deref())?;
+            let mut body = json!({ "plan": Value::Null });
+            if let Some(cid) = command_id { body["command_id"] = json!(cid); }
+            c.timeout = Duration::from_secs(30);
+            let env = c.post(&format!("/v1/battles/{id}/plan"), Scope::Execute, Some(&body))?;
+            if !env.ok { return Err(env.error.unwrap_or_else(|| ErrorBody::new(codes::INTERNAL_ERROR, "plan 取消失败"))); }
             Ok(env.data)
         }
         BattleCmd::Ack { id } => {

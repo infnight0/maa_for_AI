@@ -49,6 +49,8 @@ pub mod codes {
     pub const TRIGGER_TIMEOUT: &str = "TRIGGER_TIMEOUT";
     pub const BATTLE_ALREADY_ENDED: &str = "BATTLE_ALREADY_ENDED";
     pub const PRECONDITION_FAILED: &str = "PRECONDITION_FAILED";
+    /// battle-plan.v1 rejected at schema/precheck time (M4); no plan state was changed.
+    pub const PLAN_REJECTED: &str = "PLAN_REJECTED";
     pub const OBSERVATION_UNKNOWN: &str = "OBSERVATION_UNKNOWN";
 }
 
