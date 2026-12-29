@@ -172,6 +172,10 @@ pub struct PolicyConfig {
     /// P2 manual battle control is off unless explicitly enabled.
     #[serde(default)]
     pub allow_battle_manual: bool,
+    /// M4-5: continuous auto battle mode is a separate explicit switch, default off. It requires
+    /// allow_battle_manual=true as well; it never resumes implicitly after pause/failure/plan changes.
+    #[serde(default)]
+    pub allow_battle_auto: bool,
     /// Upper bound for one explicit advance window (milliseconds).
     #[serde(default = "default_max_advance_ms")]
     pub max_advance_ms: u64,
@@ -194,6 +198,7 @@ impl Default for PolicyConfig {
             allow_copilot: true,
             max_fight_runs: default_max_runs(),
             allow_battle_manual: false,
+            allow_battle_auto: false,
             max_advance_ms: default_max_advance_ms(),
         }
     }
@@ -238,6 +243,19 @@ pub struct BattleConfig {
     /// Non-periodic snapshots (action/failure/paused/event/manual) are kept.
     #[serde(default = "default_battle_max_periodic_snapshots")]
     pub max_periodic_snapshots: u32,
+    /// M4-5 continuous auto: budget of one internal window (ms). Each window resumes, evaluates
+    /// the plan, executes at most auto_max_actions_per_window actions, then pauses and confirms
+    /// before the next window. 0 is invalid when auto is started (falls back to default clamp).
+    #[serde(default = "default_battle_auto_window_ms")]
+    pub auto_window_ms: u64,
+    /// M4-5: maximum actions per auto window (1..=8). When reached the window ends early with a
+    /// confirmed pause before the next window, so state is re-evaluated and takeover stays prompt.
+    #[serde(default = "default_battle_auto_max_actions")]
+    pub auto_max_actions_per_window: u32,
+    /// M4-5: safety cap on auto windows per explicit auto start (1..=200). Reaching it stops auto
+    /// and leaves the session paused; it never auto-starts another run.
+    #[serde(default = "default_battle_auto_max_windows")]
+    pub auto_max_windows: u32,
 }
 
 fn default_battle_min_conf() -> f64 { 0.8 }
@@ -248,6 +266,9 @@ fn default_battle_action_timeout_ms() -> u64 { 5000 }
 fn default_battle_poll_ms() -> u64 { 150 }
 fn default_battle_sampling_margin_ms() -> u64 { 200 }
 fn default_battle_max_periodic_snapshots() -> u32 { 200 }
+fn default_battle_auto_window_ms() -> u64 { 12000 }
+fn default_battle_auto_max_actions() -> u32 { 1 }
+fn default_battle_auto_max_windows() -> u32 { 20 }
 
 impl Default for BattleConfig {
     fn default() -> Self {
@@ -262,6 +283,9 @@ impl Default for BattleConfig {
             sampling_ms: 0,
             sampling_margin_ms: default_battle_sampling_margin_ms(),
             max_periodic_snapshots: default_battle_max_periodic_snapshots(),
+            auto_window_ms: default_battle_auto_window_ms(),
+            auto_max_actions_per_window: default_battle_auto_max_actions(),
+            auto_max_windows: default_battle_auto_max_windows(),
         }
     }
 }

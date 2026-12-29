@@ -135,6 +135,12 @@ fn tools() -> Vec<Value> {
             "cancel": { "type": "boolean", "default": false },
             "command_id": { "type": "string", "minLength": 1, "maxLength": 200 }
         }, "additionalProperties": false } }));
+    v.push(json!({ "name": "maa_battle_auto", "description": "[写操作/显式策略] M4-5 连续自动模式：action=start 需要显式 command_id，且守护进程 policy.allow_battle_manual 与 policy.allow_battle_auto 都开启（默认关闭）；仅从已确认暂停且存在可执行计划规则/排队动作的会话启动，接受后立即返回并按窗口循环（每窗口最多指定动作数，然后暂停确认）。action=stop 请求停止并先暂停确认。计划修改/人工动作/暂停/任何失败都会先停止并确认暂停，不提供隐式恢复；不接受坐标/原始输入。",
+        "inputSchema": { "type": "object", "properties": {
+            "action": { "type": "string", "enum": ["start", "stop"] },
+            "battle_id": { "type": "string" },
+            "command_id": { "type": "string", "minLength": 1, "maxLength": 200 }
+        }, "required": ["action"], "additionalProperties": false } }));
     v.push(json!({ "name": "maa_battle_pause", "description": "[写操作] 请求暂停（幂等）。已暂停时只读核对不点击；推进中为提前暂停，等新帧确认后返回。",
         "inputSchema": { "type": "object", "properties": { "battle_id": { "type": "string" } }, "additionalProperties": false } }));
     v.push(json!({ "name": "maa_battle_ack", "description": "[写操作] 显式确认 needs_attention/pause_unconfirmed：只有新帧确认暂停后才回到 paused，不会自动恢复推进或重试动作。",
@@ -320,6 +326,24 @@ fn call_tool(home: &std::path::Path, name: &str, args: &Value) -> Result<Value, 
             c.timeout = Duration::from_secs(60);
             ok_data(serde_json::to_value(c.post(&format!("/v1/battles/{}/end", enc(&id)), Scope::Execute, Some(&json!({})))? ).unwrap_or_default())
         }
+        "maa_battle_auto" => {
+            let mut c = c;
+            let id = battle_id_for(&c, args)?;
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            match action {
+                "start" => {
+                    let command_id = args.get("command_id").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| ErrorBody::new(codes::INVALID_PARAMS, "maa_battle_auto start 需要非空 command_id（幂等）"))?;
+                    c.timeout = Duration::from_secs(30);
+                    ok_data(serde_json::to_value(c.post(&format!("/v1/battles/{}/auto/start", enc(&id)), Scope::Execute, Some(&json!({ "command_id": command_id })))? ).unwrap_or_default())
+                }
+                "stop" => {
+                    c.timeout = Duration::from_secs(60);
+                    ok_data(serde_json::to_value(c.post(&format!("/v1/battles/{}/auto/stop", enc(&id)), Scope::Execute, Some(&json!({})))? ).unwrap_or_default())
+                }
+                other => Err(ErrorBody::new(codes::INVALID_PARAMS, format!("maa_battle_auto.action 必须是 start/stop（收到 {other}）"))),
+            }
+        }
         other => Err(ErrorBody::new(codes::NOT_FOUND, format!("未知工具 `{other}`"))),
     }
 }
@@ -391,7 +415,7 @@ mod tests {
     fn battle_tools_are_thin_and_hide_raw_input() {
         let list = tools();
         let names: Vec<&str> = list.iter().filter_map(|t| t["name"].as_str()).collect();
-        for expected in ["maa_battle_status", "maa_battle_attach", "maa_battle_advance", "maa_battle_deploy", "maa_battle_plan", "maa_battle_pause", "maa_battle_ack", "maa_battle_end"] {
+        for expected in ["maa_battle_status", "maa_battle_attach", "maa_battle_advance", "maa_battle_deploy", "maa_battle_plan", "maa_battle_auto", "maa_battle_pause", "maa_battle_ack", "maa_battle_end"] {
             assert!(names.contains(&expected), "missing tool {expected}");
         }
         let all = serde_json::to_string(&list).unwrap();

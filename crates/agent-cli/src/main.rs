@@ -111,6 +111,11 @@ enum BattleCmd {
         id: Option<String>,
         #[arg(long)] command_id: Option<String>,
     },
+    /// M4-5 显式连续自动模式（单独策略开关 policy.allow_battle_auto，默认关闭）
+    Auto {
+        #[command(subcommand)]
+        cmd: BattleAutoCmd,
+    },
     /// 显式确认 needs_attention/pause_unconfirmed（需要画面确认暂停）
     Ack { id: Option<String> },
     /// 结束会话并释放设备
@@ -128,6 +133,17 @@ enum BattleCmd {
     },
     /// 列出战斗会话
     List,
+}
+
+#[derive(Subcommand, Debug)]
+enum BattleAutoCmd {
+    /// 显式启动连续自动执行（要求已确认暂停、绑定计划且有可执行规则/排队动作）
+    Start {
+        id: Option<String>,
+        #[arg(long)] command_id: String,
+    },
+    /// 显式停止连续自动模式（先暂停并确认；没有隐式恢复）
+    Stop { id: Option<String> },
 }
 
 #[derive(Args, Debug)]
@@ -581,6 +597,22 @@ fn battle_command(c: &AgentClient, cmd: &BattleCmd) -> Result<Value, ErrorBody> 
             if !env.ok { return Err(env.error.unwrap_or_else(|| ErrorBody::new(codes::INTERNAL_ERROR, "plan 取消失败"))); }
             Ok(env.data)
         }
+        BattleCmd::Auto { cmd } => match cmd {
+            BattleAutoCmd::Start { id, command_id } => {
+                let id = battle_id(&c, id.as_deref())?;
+                c.timeout = Duration::from_secs(30);
+                let env = c.post(&format!("/v1/battles/{id}/auto/start"), Scope::Execute, Some(&json!({ "command_id": command_id })))?;
+                if !env.ok { return Err(env.error.unwrap_or_else(|| ErrorBody::new(codes::INTERNAL_ERROR, "auto start 失败"))); }
+                Ok(env.data)
+            }
+            BattleAutoCmd::Stop { id } => {
+                let id = battle_id(&c, id.as_deref())?;
+                c.timeout = Duration::from_secs(60);
+                let env = c.post(&format!("/v1/battles/{id}/auto/stop"), Scope::Execute, Some(&json!({})))?;
+                if !env.ok { return Err(env.error.unwrap_or_else(|| ErrorBody::new(codes::INTERNAL_ERROR, "auto stop 失败"))); }
+                Ok(env.data)
+            }
+        },
         BattleCmd::Ack { id } => {
             let id = battle_id(&c, id.as_deref())?;
             c.timeout = Duration::from_secs(60);

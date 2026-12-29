@@ -239,6 +239,8 @@ pub enum Trigger {
     Overshoot,
     /// Explicitly resume continuous auto execution (never implied by advance).
     ResumeAuto,
+    /// M4-5: explicit stop of the continuous auto controller. Only valid with a verified pause.
+    AutoStop,
     Acknowledge { resume_auto: bool },
     /// Explicit end of the session: stop requesting input and release the lease.
     End,
@@ -278,6 +280,9 @@ pub struct ControlSession {
     pub needs_attention: bool,
     pub advance_budget_ms: Option<u64>,
     pub auto_allowed: bool,
+    /// M4-5: an explicit continuous-auto session was started and is still active. It is cleared
+    /// by AutoStop, any human takeover/plan modification/pause request, failure, pause loss and End.
+    pub auto_active: bool,
     /// Number of semantic actions accepted into the next advance window.
     pub queued_actions: u64,
     /// Number of queued actions that were scheduled into the current/last advance window.
@@ -297,6 +302,7 @@ impl ControlSession {
             needs_attention: false,
             advance_budget_ms: None,
             auto_allowed,
+            auto_active: false,
             queued_actions: 0,
             actions_in_advance: 0,
         }
@@ -317,6 +323,7 @@ impl ControlSession {
             needs_attention: false,
             advance_budget_ms: None,
             auto_allowed,
+            auto_active: false,
             queued_actions: 0,
             actions_in_advance: 0,
         })
@@ -325,6 +332,7 @@ impl ControlSession {
     pub fn state(&self) -> BattleState { self.state }
     pub fn pause_verified(&self) -> bool { self.pause_verified }
     pub fn plan_version(&self) -> u32 { self.plan_version }
+    pub fn auto_active(&self) -> bool { self.auto_active }
 
     /// Apply a trigger. Returns the new state. Inputs are always rejected unless paused or
     /// explicitly advancing; a pause that is not confirmed never allows input.
@@ -337,6 +345,7 @@ impl ControlSession {
             self.state = BattleState::Ended;
             self.pause_verified = false;
             self.advance_budget_ms = None;
+            self.auto_active = false;
             return Ok(self.state);
         }
         let next = match (&from, &trigger) {
@@ -368,26 +377,35 @@ impl ControlSession {
                 BattleState::Paused
             }
             (BattleState::Paused, Trigger::PauseRequested | Trigger::TakeControl) => { self.pause_verified = false; BattleState::Pausing }
-            (BattleState::Paused, Trigger::AutoStart) if self.auto_allowed => { self.pause_verified = false; BattleState::AutoRunning }
+            // M4-5: continuous auto may only start from a verified pause, with the separate
+            // policy switch enabled; it keeps pause_verified until the first window resumes.
+            (BattleState::Paused, Trigger::AutoStart) => {
+                if !self.auto_allowed { return Err(BattleError::InvalidTransition { from, trigger: format!("{trigger:?}") }); }
+                if !self.pause_verified { return Err(BattleError::InputBlockedUntilPauseVerified); }
+                self.auto_active = true;
+                BattleState::AutoRunning
+            }
             (BattleState::Paused, Trigger::RuleFailed) => { self.failure_reason = Some("rule_failed".into()); self.needs_attention = true; BattleState::NeedsAttention }
 
             // ---- advancing: only stop triggers; no concurrent advance / actions ----
             (BattleState::Advancing, Trigger::BudgetExhausted | Trigger::Overshoot) => { self.pause_verified = false; BattleState::Pausing }
-            (BattleState::Advancing, Trigger::RuleFailed) => { self.pause_verified = false; self.failure_reason = Some("rule_failed".into()); BattleState::Pausing }
-            (BattleState::Advancing, Trigger::TakeControl | Trigger::ManualAction | Trigger::PauseRequested) => { self.pause_verified = false; BattleState::Pausing }
+            (BattleState::Advancing, Trigger::RuleFailed) => { self.pause_verified = false; self.failure_reason = Some("rule_failed".into()); self.auto_active = false; BattleState::Pausing }
+            (BattleState::Advancing, Trigger::TakeControl | Trigger::ManualAction | Trigger::PauseRequested) => { self.pause_verified = false; self.auto_active = false; BattleState::Pausing }
 
             // ---- pausing: only a verified frame (or failure) advances the state ----
             (BattleState::Pausing, Trigger::PauseVerified) => {
                 self.pause_verified = true;
-                if self.failure_reason.is_some() { self.needs_attention = true; BattleState::NeedsAttention } else { BattleState::Paused }
+                if self.failure_reason.is_some() { self.needs_attention = true; self.auto_active = false; BattleState::NeedsAttention }
+                else if self.auto_active { BattleState::AutoRunning } else { BattleState::Paused }
             }
-            (BattleState::Pausing, Trigger::PauseFailed) => { self.pause_verified = false; BattleState::PauseUnconfirmed }
-            (BattleState::Pausing, Trigger::RuleFailed) => { self.failure_reason = Some("rule_failed".into()); self.pause_verified = false; BattleState::Pausing }
+            (BattleState::Pausing, Trigger::PauseFailed) => { self.pause_verified = false; self.auto_active = false; BattleState::PauseUnconfirmed }
+            (BattleState::Pausing, Trigger::RuleFailed) => { self.failure_reason = Some("rule_failed".into()); self.pause_verified = false; self.auto_active = false; BattleState::Pausing }
             (BattleState::Pausing, Trigger::PauseRequested | Trigger::TakeControl | Trigger::ManualAction) => { BattleState::Pausing }
 
             // ---- pause unconfirmed: no input until a frame verifies pause or a human acknowledges ----
             (BattleState::PauseUnconfirmed, Trigger::PauseVerified) => {
                 self.pause_verified = true;
+                self.auto_active = false;
                 if self.failure_reason.is_some() { self.needs_attention = true; BattleState::NeedsAttention } else { BattleState::Paused }
             }
             (BattleState::PauseUnconfirmed, Trigger::TakeControl) => { BattleState::Pausing }
@@ -405,16 +423,30 @@ impl ControlSession {
                     self.failure_reason = None; self.needs_attention = false; BattleState::Paused
                 } else { BattleState::NeedsAttention }
             }
-            (BattleState::NeedsAttention, Trigger::Acknowledge { resume_auto }) if *resume_auto && self.auto_allowed => {
-                self.failure_reason = None; self.needs_attention = false; self.pause_verified = false; BattleState::AutoRunning
-            }
+            // resume_auto=true is intentionally NOT supported: failures never implicitly resume auto.
             (BattleState::NeedsAttention, Trigger::TakeControl | Trigger::PauseRequested | Trigger::ManualAction) => { BattleState::NeedsAttention }
             (BattleState::NeedsAttention, Trigger::PauseFailed) => { self.pause_verified = false; BattleState::PauseUnconfirmed }
 
-            // ---- legacy continuous mode (reserved for M4) ----
-            (BattleState::AutoRunning, Trigger::TakeControl | Trigger::ModifyPlan | Trigger::ManualAction | Trigger::RuleFailed) => { self.pause_verified = false; BattleState::Pausing }
-            (BattleState::AutoRunning, Trigger::PauseRequested) => { BattleState::Pausing }
-            (BattleState::AutoRunning, Trigger::PauseVerified) => { self.pause_verified = true; BattleState::Paused }
+            // ---- M4-5 continuous mode: explicit windows from a verified pause, explicit stop ----
+            (BattleState::AutoRunning, Trigger::Advance { budget_ms }) => {
+                if *budget_ms == 0 { return Err(BattleError::MissingBudget); }
+                if !self.auto_allowed || !self.auto_active { return Err(BattleError::InvalidTransition { from, trigger: format!("{trigger:?}") }); }
+                if !self.pause_verified { return Err(BattleError::InputBlockedUntilPauseVerified); }
+                self.advance_budget_ms = Some(*budget_ms);
+                self.actions_in_advance = self.queued_actions;
+                self.last_advance = Some(AdvanceReport { requested_ms: *budget_ms, observed_game_ms: None, wall_ms: 0, overshoot_ms: None, time_precision: "pending".into(), pause_verified: false });
+                self.pause_verified = false;
+                BattleState::Advancing
+            }
+            (BattleState::AutoRunning, Trigger::RuleFailed) => { self.pause_verified = false; self.failure_reason = Some("rule_failed".into()); self.auto_active = false; BattleState::Pausing }
+            (BattleState::AutoRunning, Trigger::TakeControl | Trigger::ModifyPlan | Trigger::ManualAction) => { self.pause_verified = false; self.auto_active = false; BattleState::Pausing }
+            (BattleState::AutoRunning, Trigger::PauseRequested) => { self.pause_verified = false; self.auto_active = false; BattleState::Pausing }
+            (BattleState::AutoRunning, Trigger::PauseVerified) => { self.pause_verified = true; self.auto_active = false; BattleState::Paused }
+            (BattleState::AutoRunning, Trigger::AutoStop) => {
+                if !self.pause_verified { return Err(BattleError::InputBlockedUntilPauseVerified); }
+                self.auto_active = false;
+                BattleState::Paused
+            }
 
             (_, Trigger::RuleFailed) => { self.failure_reason = Some("rule_failed".into()); self.pause_verified = false; BattleState::NeedsAttention }
             _ => return Err(BattleError::InvalidTransition { from, trigger: format!("{trigger:?}") }),
@@ -447,7 +479,9 @@ impl ControlSession {
         }
         self.pause_verified = true;
         if let Some(r) = self.last_advance.as_mut() { r.pause_verified = true; }
-        self.state = if self.failure_reason.is_some() { self.needs_attention = true; BattleState::NeedsAttention } else { BattleState::Paused };
+        self.state = if self.failure_reason.is_some() {
+            self.needs_attention = true; self.auto_active = false; BattleState::NeedsAttention
+        } else if self.auto_active { BattleState::AutoRunning } else { BattleState::Paused };
         Ok(self.state)
     }
 }
@@ -775,5 +809,58 @@ mod tests {
         assert!(matches!(g.begin("cmd-1", "advance", "fp-changed"), CommandDecision::Conflict(_)));
         assert!(matches!(g.begin("cmd-1", "pause", "fp-1"), CommandDecision::Conflict(_)));
         assert!(matches!(g.begin("cmd-3", "pause", "fp-3"), CommandDecision::Execute(r) if r.seq == 2));
+    }
+
+    #[test]
+    fn auto_mode_requires_separate_policy_verified_pause_and_never_resumes_implicitly() {
+        let fact = verified_pause();
+        // With auto_allowed=false (default) AutoStart is rejected.
+        let mut s = ControlSession::from_verified_pause(&fact, 0.8, false).unwrap();
+        assert!(s.apply(Trigger::AutoStart).is_err());
+        assert!(!s.auto_active());
+        // With the separate policy enabled: start -> window -> verified pause -> still auto -> explicit stop.
+        let mut s = ControlSession::from_verified_pause(&fact, 0.8, true).unwrap();
+        assert_eq!(s.apply(Trigger::AutoStart).unwrap(), BattleState::AutoRunning);
+        assert!(s.auto_active() && s.pause_verified());
+        assert_eq!(s.apply(Trigger::Advance { budget_ms: 1000 }).unwrap(), BattleState::Advancing);
+        assert!(!s.pause_verified() && s.auto_active(), "auto flag stays active across its window");
+        assert_eq!(s.apply(Trigger::BudgetExhausted).unwrap(), BattleState::Pausing);
+        assert_eq!(s.apply(Trigger::PauseVerified).unwrap(), BattleState::AutoRunning, "a confirmed pause between windows keeps auto active");
+        assert!(s.pause_verified() && s.auto_active());
+        assert_eq!(s.apply(Trigger::AutoStop).unwrap(), BattleState::Paused);
+        assert!(!s.auto_active() && s.pause_verified());
+        // Human pause during an auto window clears auto: the verified pause returns to Paused, not AutoRunning.
+        let mut s = ControlSession::from_verified_pause(&fact, 0.8, true).unwrap();
+        s.apply(Trigger::AutoStart).unwrap();
+        s.apply(Trigger::Advance { budget_ms: 1000 }).unwrap();
+        assert_eq!(s.apply(Trigger::PauseRequested).unwrap(), BattleState::Pausing);
+        assert!(!s.auto_active());
+        assert_eq!(s.apply(Trigger::PauseVerified).unwrap(), BattleState::Paused);
+        // Failure during an auto window stops auto and needs a verified pause before NeedsAttention.
+        let mut s = ControlSession::from_verified_pause(&fact, 0.8, true).unwrap();
+        s.apply(Trigger::AutoStart).unwrap();
+        s.apply(Trigger::Advance { budget_ms: 1000 }).unwrap();
+        assert_eq!(s.apply(Trigger::RuleFailed).unwrap(), BattleState::Pausing);
+        assert!(!s.auto_active());
+        assert_eq!(s.apply(Trigger::PauseVerified).unwrap(), BattleState::NeedsAttention);
+        // Acknowledge with resume_auto=true is rejected: no implicit auto resume after failure.
+        assert!(s.apply(Trigger::Acknowledge { resume_auto: true }).is_err());
+        assert_eq!(s.state(), BattleState::NeedsAttention);
+        assert!(!s.auto_active());
+        assert_eq!(s.apply(Trigger::Acknowledge { resume_auto: false }).unwrap(), BattleState::Paused);
+        assert_eq!(s.apply(Trigger::AutoStart).unwrap(), BattleState::AutoRunning, "only an explicit AutoStart after ack resumes");
+        // Pause loss clears auto and PauseVerified never jumps back to AutoRunning from PauseUnconfirmed.
+        let mut s = ControlSession::from_verified_pause(&fact, 0.8, true).unwrap();
+        s.apply(Trigger::AutoStart).unwrap();
+        s.apply(Trigger::Advance { budget_ms: 1000 }).unwrap();
+        s.apply(Trigger::BudgetExhausted).unwrap();
+        assert_eq!(s.apply(Trigger::PauseFailed).unwrap(), BattleState::PauseUnconfirmed);
+        assert!(!s.auto_active());
+        assert_eq!(s.apply(Trigger::PauseVerified).unwrap(), BattleState::Paused);
+        // AutoStart is rejected unless the pause fact is verified.
+        let mut a = ControlSession::attaching(true);
+        assert_eq!(a.apply(Trigger::AutoStart).unwrap(), BattleState::Attaching, "attaching never enters auto");
+        assert!(!a.auto_active() && !a.pause_verified());
+        assert!(a.apply(Trigger::Advance { budget_ms: 100 }).is_err());
     }
 }

@@ -592,7 +592,7 @@ fn battle_plan_endpoint_wiring_and_capabilities() {
 
 #[test]
 fn battle_snapshot_timeline_route_error_enrichment_and_scopes() {
-    let env = TestEnv::new("normal", |c, _| { c.policy.allow_battle_manual = true; });
+    let env = TestEnv::new("normal", |c, _| { c.policy.allow_battle_manual = true; c.policy.allow_battle_auto = true; });
     agentd::battle::start_actor(env.daemon.clone());
     // Unknown battle timeline -> NOT_FOUND with battle_id enrichment.
     let e = env.client.get("/v1/battles/b_nope/snapshots?expand=true&limit=10", Scope::Read).unwrap();
@@ -616,6 +616,8 @@ fn battle_snapshot_timeline_route_error_enrichment_and_scopes() {
         ("/v1/battles/b_nope/end", json!({})),
         ("/v1/battles/b_nope/advance", json!({"budget_ms": 100, "command_id": "c2"})),
         ("/v1/battles/b_nope/actions", json!({"type": "deploy", "operator": "红", "tile": [6, 5], "direction": "right", "command_id": "c3"})),
+        ("/v1/battles/b_nope/auto/start", json!({"command_id": "c4"})),
+        ("/v1/battles/b_nope/auto/stop", json!({})),
     ] {
         let e = ro.post(path, Scope::Execute, Some(&body)).unwrap();
         assert!(!e.ok, "{path}");
@@ -628,5 +630,21 @@ fn battle_snapshot_timeline_route_error_enrichment_and_scopes() {
     assert!(caps.data["battle"]["endpoints"].to_string().contains("/snapshots"));
     assert!(caps.data["battle"]["errors"].to_string().contains("CALIBRATION_INVALID"));
     assert_eq!(caps.data["battle"]["calibration_support"]["stage"], json!("1-7"));
+    assert_eq!(caps.data["battle"]["auto"]["enabled"], json!(true));
+    assert_eq!(caps.data["battle"]["auto"]["default"], json!(false));
+    assert_eq!(caps.data["battle"]["auto"]["explicit_start_only"], json!(true));
+    assert!(caps.data["battle"]["endpoints"].to_string().contains("/auto/start"));
     assert!(!caps.data["battle"].to_string().contains("card_px"));
+    // Auto start on an unknown battle: valid command_id, policy on -> NOT_FOUND enriched with command_id.
+    let e = env.client.post("/v1/battles/b_nope/auto/start", Scope::Execute, Some(&json!({"command_id": "auto-c1"}))).unwrap();
+    assert!(!e.ok);
+    let err = e.error.unwrap();
+    assert_eq!(err.code, codes::NOT_FOUND, "{err:?}");
+    let d = err.details.unwrap();
+    assert_eq!(d["battle_id"], json!("b_nope"));
+    assert_eq!(d["command_id"], json!("auto-c1"));
+    // Auto start requires command_id.
+    let e = env.client.post("/v1/battles/b_nope/auto/start", Scope::Execute, Some(&json!({}))).unwrap();
+    assert!(!e.ok);
+    assert_eq!(e.error.unwrap().code, codes::INVALID_PARAMS);
 }

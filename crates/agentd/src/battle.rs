@@ -38,6 +38,10 @@ pub enum BattleRequest {
     Action { battle_id: String, action: Value, command_id: String, reply: Reply },
     /// M4: set/replace (Some) or clear (None) the battle-plan.v1 bound to a paused session.
     SetPlan { battle_id: String, plan: Option<Value>, command_id: Option<String>, reply: Reply },
+    /// M4-5: explicit continuous auto start (separate policy switch, default off).
+    AutoStart { battle_id: String, command_id: String, reply: Reply },
+    /// M4-5: explicit request to stop a running continuous auto loop and pause first.
+    AutoStop { battle_id: String, reply: Reply },
     End { battle_id: String, reply: Reply },
     Acknowledge { battle_id: String, reply: Reply },
 }
@@ -119,6 +123,64 @@ struct ActiveBattle {
     snapshot_seq: u64,
     /// M6-6 observability: sampling/OCR/advance/action counters persisted in the session view.
     stats: BattleStats,
+    /// M4-5: explicit continuous auto mode audit state.
+    auto: AutoState,
+}
+
+/// M4-5 continuous auto audit state. Running is derived from ControlSession::auto_active(); the
+/// rest records explicit start/window/stop decisions for the session view and events.
+#[derive(Debug, Clone, Default)]
+struct AutoState {
+    auto_id: Option<String>,
+    running: bool,
+    windows: u64,
+    total_actions: u64,
+    stop_reason: Option<String>,
+    started_at: Option<String>,
+    stopped_at: Option<String>,
+    last_window: Option<Value>,
+    max_actions_per_window: u32,
+    max_windows: u32,
+    window_ms: u64,
+}
+
+impl AutoState {
+    fn to_json(&self, session_active: bool) -> Value {
+        json!({
+            "running": session_active || self.running,
+            "auto_id": self.auto_id,
+            "windows": self.windows,
+            "actions_executed_total": self.total_actions,
+            "stop_reason": self.stop_reason,
+            "started_at": self.started_at,
+            "stopped_at": self.stopped_at,
+            "window_ms": self.window_ms,
+            "max_actions_per_window": self.max_actions_per_window,
+            "max_windows": self.max_windows,
+            "last_window": self.last_window,
+            "note": "M4-5 连续自动模式只在显式 auto/start 后运行；计划修改/人工动作/暂停/失败都会先停止并请求/确认暂停，不提供隐式恢复",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InterruptKind { Pause, AutoStop, SetPlan, Action }
+
+/// Requests received while an auto window is running. Human pause/stop/plan-modify/manual-action
+/// interrupt the window; after the pause is verified the deferred replies are answered.
+#[derive(Default)]
+struct AutoInterrupt {
+    requested: bool,
+    reason: Option<String>,
+    deferred: Vec<(Reply, InterruptKind)>,
+}
+
+impl AutoInterrupt {
+    fn request(&mut self, reason: &str, reply: Reply, kind: InterruptKind) {
+        self.requested = true;
+        if self.reason.is_none() { self.reason = Some(reason.to_string()); }
+        self.deferred.push((reply, kind));
+    }
 }
 
 /// M6-6 observability counters. Kept small and serializable into the session view; rates are
@@ -216,6 +278,21 @@ fn actor_loop(daemon: Arc<Daemon>, rx: Receiver<BattleRequest>) {
                 let r = handle_set_plan(&daemon, &mut active, &battle_id, plan, command_id.as_deref());
                 let _ = reply.send(r);
             }
+            BattleRequest::AutoStart { battle_id, command_id, reply } => {
+                match handle_auto_start(&daemon, &mut active, &battle_id, &command_id) {
+                    Ok(v) => {
+                        // Reply as soon as the explicit start is accepted; the actor then runs the
+                        // auto loop synchronously and polls rx for pause/stop/takeover requests.
+                        let _ = reply.send(Ok(v));
+                        handle_auto_run(&daemon, &mut active, &rx, &battle_id);
+                    }
+                    Err(e) => { let _ = reply.send(Err(e)); }
+                }
+            }
+            BattleRequest::AutoStop { battle_id, reply } => {
+                let r = handle_auto_stop(&daemon, &mut active, &battle_id);
+                let _ = reply.send(r);
+            }
             BattleRequest::End { battle_id, reply } => {
                 let r = handle_end(&daemon, &mut active, &battle_id);
                 let _ = reply.send(r);
@@ -269,6 +346,7 @@ fn session_view(ab: &ActiveBattle, active: bool) -> Value {
         "last_action": ab.last_action,
         "snapshot": ab.snapshot,
         "plan": ab.plan.as_ref().map(|p| p.summary()),
+        "auto": ab.auto.to_json(ab.session.auto_active()),
         "stats": ab.stats.to_json(),
         "pending_action_count": ab.pending_actions.len(),
         "queued_actions": ab.pending_actions.iter().map(QueuedAction::to_json).collect::<Vec<_>>(),
@@ -565,7 +643,7 @@ fn handle_attach(daemon: &Arc<Daemon>, active: &mut Option<ActiveBattle>) -> Res
     });
     let mut ab = ActiveBattle {
         battle_id: battle_id.clone(),
-        session: ControlSession::attaching(false),
+        session: ControlSession::attaching(daemon.config.policy.allow_battle_auto),
         io,
         snapshot: None,
         pending_actions: VecDeque::new(),
@@ -577,6 +655,7 @@ fn handle_attach(daemon: &Arc<Daemon>, active: &mut Option<ActiveBattle>) -> Res
         last_action: None,
         snapshot_seq: 0,
         stats: BattleStats::default(),
+        auto: AutoState::default(),
     };
     persist(daemon, &ab, true);
     event(daemon, &ab, "attaching", &json!({ "note": "lease acquired; waiting for a verified pause frame" }));
@@ -1204,16 +1283,36 @@ fn busy_err(battle_id: &str, what: &str) -> ErrorBody {
         .details(json!({ "battle_id": battle_id }))
 }
 
-fn poll_during_advance(ab: &ActiveBattle, rx: &Receiver<BattleRequest>, early: &mut bool, deferred: &mut Vec<Reply>) {
+fn poll_during_advance(ab: &ActiveBattle, rx: &Receiver<BattleRequest>, early: &mut bool, deferred: &mut Vec<Reply>, mut auto_interrupt: Option<&mut AutoInterrupt>) {
     loop {
         match rx.try_recv() {
             Ok(BattleRequest::Pause { battle_id, reply }) => {
                 if battle_id == ab.battle_id {
                     *early = true;
-                    deferred.push(reply);
+                    match auto_interrupt.as_deref_mut() {
+                        Some(ctx) => ctx.request("pause_endpoint", reply, InterruptKind::Pause),
+                        None => deferred.push(reply),
+                    }
                 } else {
                     let _ = reply.send(Err(not_found(&battle_id)));
                 }
+            }
+            Ok(BattleRequest::AutoStop { battle_id, reply }) => {
+                if battle_id == ab.battle_id {
+                    match auto_interrupt.as_deref_mut() {
+                        Some(ctx) => { *early = true; ctx.request("auto_stop_endpoint", reply, InterruptKind::AutoStop); }
+                        None => {
+                            let _ = reply.send(Err(ErrorBody::new(codes::CONTROL_BUSY, "窗口正在执行显式推进，当前没有可停止的连续自动模式")
+                                .retryable(true).details(json!({ "battle_id": battle_id, "state": state_str(ab.session.state()) }))));
+                        }
+                    }
+                } else {
+                    let _ = reply.send(Err(not_found(&battle_id)));
+                }
+            }
+            Ok(BattleRequest::AutoStart { battle_id, reply, .. }) => {
+                let _ = reply.send(Err(ErrorBody::new(codes::CONTROL_BUSY, "自动模式已在运行或推进窗口进行中，不能重复启动")
+                    .retryable(true).details(json!({ "battle_id": battle_id, "state": state_str(ab.session.state()) }))));
             }
             Ok(BattleRequest::Snapshot { battle_id, reply, .. }) => { let _ = reply.send(Err(busy_err(&battle_id, "snapshot"))); }
             Ok(BattleRequest::Advance { battle_id, command_id, reply, .. }) => {
@@ -1221,13 +1320,23 @@ fn poll_during_advance(ab: &ActiveBattle, rx: &Receiver<BattleRequest>, early: &
                     .retryable(true).details(json!({ "battle_id": battle_id, "state": state_str(ab.session.state()) }))));
             }
             Ok(BattleRequest::Action { battle_id, reply, .. }) => {
-                let _ = reply.send(Err(ErrorBody::new(codes::BATTLE_NOT_PAUSED, "推进进行中，不能排队新动作；等 advance 返回 paused 后再提交")
-                    .details(json!({ "battle_id": battle_id, "state": state_str(ab.session.state()) }))));
+                match auto_interrupt.as_deref_mut() {
+                    Some(ctx) => { *early = true; ctx.request("manual_action", reply, InterruptKind::Action); }
+                    None => {
+                        let _ = reply.send(Err(ErrorBody::new(codes::BATTLE_NOT_PAUSED, "推进进行中，不能排队新动作；等 advance 返回 paused 后再提交")
+                            .details(json!({ "battle_id": battle_id, "state": state_str(ab.session.state()) }))));
+                    }
+                }
             }
             Ok(BattleRequest::SetPlan { battle_id, reply, .. }) => {
-                let _ = reply.send(Err(ErrorBody::new(codes::CONTROL_BUSY, "推进窗口进行中，不允许修改计划；等 advance 返回 paused 后再设置/替换/取消")
-                    .retryable(true)
-                    .details(json!({ "battle_id": battle_id, "state": state_str(ab.session.state()), "plan_version": ab.session.plan_version() }))));
+                match auto_interrupt.as_deref_mut() {
+                    Some(ctx) => { *early = true; ctx.request("plan_modify", reply, InterruptKind::SetPlan); }
+                    None => {
+                        let _ = reply.send(Err(ErrorBody::new(codes::CONTROL_BUSY, "推进窗口进行中，不允许修改计划；等 advance 返回 paused 后再设置/替换/取消")
+                            .retryable(true)
+                            .details(json!({ "battle_id": battle_id, "state": state_str(ab.session.state()), "plan_version": ab.session.plan_version() }))));
+                    }
+                }
             }
             Ok(BattleRequest::End { battle_id, reply }) => { let _ = reply.send(Err(busy_err(&battle_id, "end"))); }
             Ok(BattleRequest::Attach { reply }) => {
@@ -1236,6 +1345,234 @@ fn poll_during_advance(ab: &ActiveBattle, rx: &Receiver<BattleRequest>, early: &
             Ok(BattleRequest::Acknowledge { battle_id, reply }) => { let _ = reply.send(Err(busy_err(&battle_id, "acknowledge"))); }
             Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M4-5 continuous auto mode (explicit separate policy switch; default off)
+// ---------------------------------------------------------------------------
+
+/// Answer requests that interrupted a running auto window. Pause/AutoStop get the paused view;
+/// plan-modify/manual-action are told the controller paused first and they must retry explicitly.
+fn reply_auto_interrupt(ab: &ActiveBattle, interrupt: &mut AutoInterrupt, stop_reason: &Option<String>) {
+    let paused_ok = matches!(ab.session.state(), BattleState::Paused | BattleState::NeedsAttention) && ab.session.pause_verified();
+    let view = session_view(ab, true);
+    for (reply, kind) in interrupt.deferred.drain(..) {
+        match kind {
+            InterruptKind::Pause | InterruptKind::AutoStop => {
+                if paused_ok { let _ = reply.send(Ok(view.clone())); }
+                else { let _ = reply.send(Err(pause_unconfirmed_error(ab, "自动模式停止后未能确认暂停"))); }
+            }
+            InterruptKind::SetPlan | InterruptKind::Action => {
+                let _ = reply.send(Err(ErrorBody::new(codes::CONTROL_BUSY, format!("连续自动模式已因 {} 先停止并确认暂停；请在会话 paused 后显式重试该命令（不提供隐式恢复或自动重新开始）", stop_reason.clone().unwrap_or_else(|| "human_interrupt".into())))
+                    .retryable(true)
+                    .hint("查询会话确认 paused；再显式调用 plan/action 或 auto/start")
+                    .details(json!({ "battle_id": ab.battle_id, "state": state_str(ab.session.state()), "pause_verified": ab.session.pause_verified(), "auto_stopped_reason": stop_reason, "session": view }))));
+            }
+        }
+    }
+}
+
+/// Explicit start of continuous auto execution. Requires policy.allow_battle_manual AND the
+/// separate policy.allow_battle_auto, a verified pause, and actual open work (plan rules or
+/// queued actions). Replies as soon as the start is accepted; the actor then runs the loop.
+fn handle_auto_start(daemon: &Arc<Daemon>, active: &mut Option<ActiveBattle>, battle_id: &str, command_id: &str) -> Result<Value, ErrorBody> {
+    if command_id.trim().is_empty() || command_id.len() > 200 {
+        return Err(ErrorBody::new(codes::INVALID_PARAMS, "auto start 需要 1..200 字符的非空 command_id"));
+    }
+    let fp = "auto:start";
+    if let Some(rec) = daemon.store.battle_command_get(battle_id, command_id)? {
+        if rec.get("kind").and_then(|v| v.as_str()) != Some("auto_start") || rec.get("fingerprint").and_then(|v| v.as_str()) != Some(fp) {
+            return Err(ErrorBody::new(codes::IDEMPOTENCY_CONFLICT, "同一个 command_id 已用于不同的命令/参数").details(json!({ "existing": rec })));
+        }
+        return stored_command_result(&rec);
+    }
+    let manual_on = daemon.config.policy.allow_battle_manual;
+    let auto_on = daemon.config.policy.allow_battle_auto;
+    if !manual_on || !auto_on {
+        return Err(ErrorBody::new(codes::POLICY_DENIED, format!("连续自动战斗未启用（policy.allow_battle_manual={manual_on} / policy.allow_battle_auto={auto_on}；两者都必须显式开启）"))
+            .hint("连续自动模式是与手动模式分开的显式策略开关，默认关闭；关闭时规则仍只在显式 advance 窗口内求值")
+            .details(json!({ "allow_battle_manual": manual_on, "allow_battle_auto": auto_on })));
+    }
+    let Some(ab) = active.as_mut() else { return Err(inactive_error(daemon, battle_id)); };
+    if ab.battle_id != battle_id { return Err(not_found(battle_id)); }
+    match ab.session.state() {
+        BattleState::Paused => {}
+        BattleState::Ended => return Err(ErrorBody::new(codes::BATTLE_ALREADY_ENDED, "战斗会话已结束")),
+        BattleState::AutoRunning => return Err(ErrorBody::new(codes::CONTROL_BUSY, "连续自动模式已在运行").retryable(true)
+            .details(json!({ "battle_id": battle_id, "auto": ab.auto.to_json(true) }))),
+        other => return Err(ErrorBody::new(codes::BATTLE_NOT_PAUSED, format!("连续自动模式只能从已确认暂停的会话显式启动（当前 {}）", state_str(other)))
+            .details(json!({ "battle_id": battle_id, "state": state_str(other), "pause_verified": ab.session.pause_verified() }))),
+    }
+    if !ab.session.pause_verified() { return Err(pause_unconfirmed_error(ab, "暂停尚未确认，不能启动连续自动模式")); }
+    let plan_open = ab.plan.as_ref().map(|p| p.has_open_rules()).unwrap_or(false);
+    if ab.pending_actions.is_empty() && !plan_open {
+        return Err(precondition("没有可执行的计划规则或排队动作，拒绝启动连续自动模式", json!({
+            "battle_id": battle_id, "has_plan": ab.plan.is_some(), "plan_open_rules": plan_open,
+            "pending_actions": ab.pending_actions.len(),
+            "hint": "先 POST /plan 设置带 open 规则的 battle-plan.v1；规则耗尽或已暂停的会话不会空转",
+        })));
+    }
+    if let Some(plan) = ab.plan.as_ref() {
+        let caps = plan_capabilities(&daemon.config);
+        let pre = battle_runtime::plan::precheck_plan(&plan.document, &caps);
+        if pre.get("valid").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(ErrorBody::new(codes::CAPABILITY_UNAVAILABLE, "当前标定/能力不再支持绑定计划，拒绝启动连续自动模式")
+                .details(json!({ "battle_id": battle_id, "precheck": pre })));
+        }
+    }
+    let window_ms = daemon.config.battle.auto_window_ms.clamp(1000, 60_000);
+    let max_actions = daemon.config.battle.auto_max_actions_per_window.clamp(1, 8);
+    let max_windows = daemon.config.battle.auto_max_windows.clamp(1, 200);
+    daemon.store.battle_command_begin(battle_id, command_id, "auto_start", fp)?;
+    if let Err(e) = ab.session.apply(Trigger::AutoStart) {
+        let err = ErrorBody::new(codes::BATTLE_NOT_PAUSED, format!("状态机拒绝 AutoStart: {e:?}")).details(json!({ "battle_id": battle_id }));
+        let _ = daemon.store.battle_command_finish(battle_id, command_id, None, Some(&err));
+        return Err(err);
+    }
+    let auto_id = new_id("au");
+    ab.auto = AutoState {
+        auto_id: Some(auto_id.clone()), running: true, windows: 0, total_actions: 0, stop_reason: None,
+        started_at: Some(now_rfc3339()), stopped_at: None, last_window: None,
+        max_actions_per_window: max_actions, max_windows, window_ms,
+    };
+    event(daemon, ab, "auto_started", &json!({
+        "command_id": command_id, "auto_id": auto_id, "plan_version": ab.session.plan_version(),
+        "plan_open_rules": plan_open, "pending_actions": ab.pending_actions.len(),
+        "window_ms": window_ms, "max_actions_per_window": max_actions, "max_windows": max_windows,
+        "policy": { "allow_battle_manual": manual_on, "allow_battle_auto": auto_on },
+        "note": "explicit separate policy switch; plan changes/manual takeover/failure/pause always pause first; no implicit resume",
+    }));
+    ab.last_command = Some(json!({ "command_id": command_id, "kind": "auto_start", "status": "running", "auto_id": auto_id }));
+    let view = json!({
+        "auto_started": true, "auto_id": auto_id, "state": state_str(ab.session.state()),
+        "auto": ab.auto.to_json(true), "session": session_view(ab, true),
+        "note": "连续自动模式已显式启动；auto/stop、pause、计划修改、人工动作或任何失败都会先请求/确认暂停并停止 auto，不提供隐式恢复",
+    });
+    // Complete the start command immediately (records the explicit start acceptance). The end of
+    // the loop is recorded by auto_window_finished/auto_stopped events and the session auto state.
+    let _ = daemon.store.battle_command_finish(battle_id, command_id, Some(&view), None);
+    persist(daemon, ab, true);
+    Ok(view)
+}
+
+/// Run the explicit auto loop until: no open rules/queued actions remain, the configured window
+/// cap is reached, a human/plan action interrupts (fires pause first), or any failure occurs.
+/// The caller has already sent the auto_started reply to the initiating client.
+fn handle_auto_run(daemon: &Arc<Daemon>, active: &mut Option<ActiveBattle>, rx: &Receiver<BattleRequest>, battle_id: &str) {
+    {
+        let Some(ab) = active.as_mut() else { return; };
+        if ab.battle_id != battle_id { return; }
+        if ab.session.state() != BattleState::AutoRunning || !ab.session.auto_active() { return; }
+    }
+    let mut stop_reason: Option<String> = None;
+    let mut last_interrupt = AutoInterrupt::default();
+    loop {
+        let Some(ab) = active.as_mut() else { return; };
+        if ab.battle_id != battle_id { return; }
+        if ab.session.state() != BattleState::AutoRunning || !ab.session.auto_active() { break; }
+        let plan_open = ab.plan.as_ref().map(|p| p.has_open_rules()).unwrap_or(false);
+        let has_pending = !ab.pending_actions.is_empty();
+        if !plan_open && !has_pending { stop_reason = Some("no_open_rules_or_pending_actions".into()); break; }
+        let max_windows = ab.auto.max_windows.clamp(1, 200) as u64;
+        if ab.auto.windows >= max_windows { stop_reason = Some("max_windows".into()); break; }
+        if !ab.session.pause_verified() { stop_reason = Some("pause_not_verified".into()); break; }
+        let window_ms = ab.auto.window_ms.clamp(1000, 60_000);
+        if let Err(e) = ab.session.apply(Trigger::Advance { budget_ms: window_ms }) {
+            stop_reason = Some(format!("advance_rejected:{e:?}"));
+            break;
+        }
+        ab.auto.windows += 1;
+        let window_no = ab.auto.windows;
+        let auto_id = ab.auto.auto_id.clone().unwrap_or_default();
+        let window_cmd = format!("auto:{auto_id}:{window_no}");
+        event(daemon, ab, "auto_window_started", &json!({
+            "auto_id": auto_id, "window": window_no, "command_id": window_cmd, "budget_ms": window_ms,
+            "max_actions_per_window": ab.auto.max_actions_per_window, "plan_version": ab.session.plan_version(),
+            "queued_actions": ab.pending_actions.len(),
+        }));
+        last_interrupt = AutoInterrupt::default();
+        let mut dummy_deferred: Vec<Reply> = Vec::new();
+        let window_result = run_advance_window(daemon, ab, rx, window_ms, &window_cmd, &mut dummy_deferred, Some(&mut last_interrupt));
+        let state_now = state_str(ab.session.state());
+        let pause_verified = ab.session.pause_verified();
+        let window_actions = match &window_result {
+            Ok(v) => v.pointer("/advance/actions_executed").and_then(|x| x.as_u64()).unwrap_or(0),
+            Err(_) => 0,
+        };
+        ab.auto.total_actions += window_actions;
+        let failure_code = window_result.as_ref().err().map(|e| e.code.clone());
+        ab.auto.last_window = Some(json!({
+            "window": window_no, "budget_ms": window_ms, "ok": window_result.is_ok(),
+            "actions_executed": window_actions, "state": state_now, "pause_verified": pause_verified,
+            "interrupted": last_interrupt.requested, "interrupt_reason": last_interrupt.reason,
+            "failure_code": failure_code, "auto_id": auto_id,
+        }));
+        event(daemon, ab, "auto_window_finished", &json!({
+            "auto_id": auto_id, "window": window_no, "ok": window_result.is_ok(),"actions_executed": window_actions,
+            "state": state_now, "pause_verified": pause_verified, "interrupted": last_interrupt.requested,
+            "interrupt_reason": last_interrupt.reason, "error": window_result.as_ref().err(),
+            "observability": ab.stats.to_json(),
+        }));
+        if let Err(e) = &window_result {
+            stop_reason = Some(format!("failure:{}", e.code));
+            break;
+        }
+        if last_interrupt.requested {
+            stop_reason = Some(last_interrupt.reason.clone().unwrap_or_else(|| "interrupted".into()));
+            break;
+        }
+        if ab.session.state() != BattleState::AutoRunning || !ab.session.auto_active() {
+            stop_reason = Some(format!("state_stopped:{state_now}"));
+            break;
+        }
+    }
+    let Some(ab) = active.as_mut() else { return; };
+    if ab.session.state() == BattleState::AutoRunning && ab.session.pause_verified() {
+        let _ = ab.session.apply(Trigger::AutoStop);
+    }
+    let reason = stop_reason.unwrap_or_else(|| "stopped".into());
+    ab.auto.running = false;
+    ab.auto.stop_reason = Some(reason.clone());
+    ab.auto.stopped_at = Some(now_rfc3339());
+    if ab.session.state() == BattleState::Paused { ab.error = None; }
+    let auto_id = ab.auto.auto_id.clone();
+    event(daemon, ab, "auto_stopped", &json!({
+        "auto_id": auto_id, "reason": reason, "state": state_str(ab.session.state()),
+        "windows": ab.auto.windows, "actions_executed_total": ab.auto.total_actions,
+        "pause_verified": ab.session.pause_verified(), "error": ab.error,
+        "note": "auto never resumes implicitly; starting again requires a new explicit auto/start with a fresh command_id",
+    }));
+    if let Some(cmd) = ab.last_command.as_mut() {
+        if cmd.get("kind").and_then(|v| v.as_str()) == Some("auto_start") {
+            cmd["status"] = json!("done");
+            cmd["stop_reason"] = json!(reason);
+        }
+    }
+    persist(daemon, ab, true);
+    reply_auto_interrupt(ab, &mut last_interrupt, &Some(reason));
+}
+
+/// Explicit stop request received while the actor is idle. During a running auto loop the same
+/// request is handled by poll_during_advance (which pauses first and replies after confirmation).
+fn handle_auto_stop(daemon: &Arc<Daemon>, active: &mut Option<ActiveBattle>, battle_id: &str) -> Result<Value, ErrorBody> {
+    let Some(ab) = active.as_mut() else { return Err(inactive_error(daemon, battle_id)); };
+    if ab.battle_id != battle_id { return Err(not_found(battle_id)); }
+    match ab.session.state() {
+        BattleState::AutoRunning => {
+            if !ab.session.pause_verified() {
+                return Err(ErrorBody::new(codes::CONTROL_BUSY, "自动模式的暂停尚未确认，不能直接停止；请等窗口暂停确认或使用 pause")
+                    .retryable(true).details(json!({ "battle_id": battle_id, "state": "auto_running" })));
+            }
+            let _ = ab.session.apply(Trigger::AutoStop);
+            ab.auto.running = false;
+            ab.auto.stop_reason = Some("auto_stop_endpoint".into());
+            ab.auto.stopped_at = Some(now_rfc3339());
+            event(daemon, ab, "auto_stopped", &json!({ "auto_id": ab.auto.auto_id, "reason": "auto_stop_endpoint", "state": state_str(ab.session.state()), "windows": ab.auto.windows, "actions_executed_total": ab.auto.total_actions, "pause_verified": ab.session.pause_verified() }));
+            persist(daemon, ab, true);
+            Ok(json!({ "auto_running": false, "state": state_str(ab.session.state()), "auto": ab.auto.to_json(false), "session": session_view(ab, true) }))
+        }
+        other => Ok(json!({ "auto_running": false, "already_stopped": true, "state": state_str(other), "auto": ab.auto.to_json(false), "session": session_view(ab, true) })),
     }
 }
 
@@ -1283,7 +1620,7 @@ fn handle_advance(daemon: &Arc<Daemon>, active: &mut Option<ActiveBattle>, rx: &
     persist(daemon, ab, true);
 
     let mut deferred: Vec<Reply> = Vec::new();
-    let result = run_advance_window(daemon, ab, rx, budget_ms, command_id, &mut deferred);
+    let result = run_advance_window(daemon, ab, rx, budget_ms, command_id, &mut deferred, None);
 
     // Complete the command record exactly once.
     match &result {
@@ -1329,7 +1666,7 @@ fn build_plan_action(daemon: &Daemon, rule_id: &str, action: &Value, plan_versio
     })
 }
 
-fn run_advance_window(daemon: &Arc<Daemon>, ab: &mut ActiveBattle, rx: &Receiver<BattleRequest>, budget_ms: u64, command_id: &str, deferred: &mut Vec<Reply>) -> Result<Value, ErrorBody> {
+fn run_advance_window(daemon: &Arc<Daemon>, ab: &mut ActiveBattle, rx: &Receiver<BattleRequest>, budget_ms: u64, command_id: &str, deferred: &mut Vec<Reply>, mut auto_interrupt: Option<&mut AutoInterrupt>) -> Result<Value, ErrorBody> {
     let t0 = Instant::now();
     let deadline = t0 + Duration::from_millis(budget_ms);
     // The plan's active clock excludes paused time: base is the cumulative active_ms frozen when
@@ -1343,6 +1680,10 @@ fn run_advance_window(daemon: &Arc<Daemon>, ab: &mut ActiveBattle, rx: &Receiver
     let mut action_results: Vec<Value> = Vec::new();
     let mut failure: Option<ErrorBody> = None;
     let mut early = false;
+    // M4-5: auto windows cap the number of actions per window; reaching the cap ends the window
+    // after the normal pause confirmation so the next window re-evaluates from a verified pause.
+    let max_actions: Option<usize> = auto_interrupt.as_ref().map(|_| daemon.config.battle.auto_max_actions_per_window.clamp(1, 8) as usize);
+    let mut action_cap_reached = false;
 
     // 1. Resume: the pause toggle in the top-right corner.
     let resume_click = low_click(daemon, ab, PAUSE_BUTTON_PX[0], PAUSE_BUTTON_PX[1]);
@@ -1368,8 +1709,8 @@ fn run_advance_window(daemon: &Arc<Daemon>, ab: &mut ActiveBattle, rx: &Receiver
 
     // 2. Active loop: queued semantic actions first (FIFO), then M4 plan rules evaluated on the
     //    latest fresh frame. At most one action is in flight at any time.
-    while failure.is_none() && !early {
-        poll_during_advance(ab, rx, &mut early, deferred);
+    while failure.is_none() && !early && !action_cap_reached {
+        poll_during_advance(ab, rx, &mut early, deferred, auto_interrupt.as_deref_mut());
         if early { break; }
         if Instant::now() >= deadline { break; }
         if let Some(qa) = ab.pending_actions.pop_front() {
@@ -1379,6 +1720,7 @@ fn run_advance_window(daemon: &Arc<Daemon>, ab: &mut ActiveBattle, rx: &Receiver
                     action_results.push(v.clone());
                     ab.last_action = Some(v);
                     if let Some(plan) = ab.plan.as_mut() { plan.record_external_completed(&qa.action_id); }
+                    if max_actions.map(|m| action_results.len() >= m).unwrap_or(false) { action_cap_reached = true; break; }
                 }
                 Err(e) => {
                     let err = with_snapshot_evidence(ab, e);
@@ -1498,6 +1840,7 @@ fn run_advance_window(daemon: &Arc<Daemon>, ab: &mut ActiveBattle, rx: &Receiver
                         }));
                         action_results.push(v.clone());
                         ab.last_action = Some(v);
+                        if max_actions.map(|m| action_results.len() >= m).unwrap_or(false) { action_cap_reached = true; break; }
                     }
                     Err(e) => {
                         let err = with_snapshot_evidence(ab, e);
@@ -1526,8 +1869,8 @@ fn run_advance_window(daemon: &Arc<Daemon>, ab: &mut ActiveBattle, rx: &Receiver
     // 3. Wait out the rest of the budget (or stop immediately on early pause / failure),
     //    taking budget-aware periodic snapshots when enabled (M5-1). The deadline/pause always
     //    wins: a periodic sample never starts unless remaining budget > last sample cost + margin.
-    while failure.is_none() && !early {
-        poll_during_advance(ab, rx, &mut early, deferred);
+    while failure.is_none() && !early && !action_cap_reached {
+        poll_during_advance(ab, rx, &mut early, deferred, auto_interrupt.as_deref_mut());
         if early { break; }
         let now = Instant::now();
         if now >= deadline { break; }
@@ -1877,7 +2220,7 @@ mod m4_fake_io_tests {
             frame_id: Some("f-initial".into()),
             calibration: "battle-calibration.v1-1280x720".into(),
         };
-        let session = ControlSession::from_verified_pause(&fact, 0.8, false).unwrap();
+        let session = ControlSession::from_verified_pause(&fact, 0.8, daemon.config.policy.allow_battle_auto).unwrap();
         let battle_id = new_id("b");
         daemon.acquire_battle_lease(&battle_id).unwrap();
         let mut ab = ActiveBattle {
@@ -1894,6 +2237,7 @@ mod m4_fake_io_tests {
             last_action: None,
             snapshot_seq: 0,
             stats: BattleStats::default(),
+            auto: AutoState::default(),
         };
         let _ = observe_frame(daemon, &mut ab, "session").expect("initial fake frame");
         Some(ab)
@@ -2488,5 +2832,199 @@ mod m4_fake_io_tests {
         let pre = battle_runtime::plan::precheck_plan(&doc, &caps);
         assert_eq!(pre["valid"], json!(false), "{pre}");
         assert_eq!(pre["rules"][0]["supported"], json!(false));
+    }
+
+    #[test]
+    fn auto_mode_runs_one_plan_deploy_then_stops_paused_without_repeating() {
+        let td = test_daemon(|c| {
+            c.policy.allow_battle_auto = true;
+            c.battle.auto_window_ms = 1000;
+            c.battle.auto_max_actions_per_window = 1;
+            c.battle.auto_max_windows = 3;
+        });
+        let io = Arc::new(FakeIo::new(true, Some(45), Some(0)));
+        let mut active = make_active(&td.daemon, io.clone());
+        let bid = active.as_ref().unwrap().battle_id.clone();
+        set_plan(&td.daemon, &mut active, Some(plan_doc(vec![deploy_rule("deploy_red", json!({"dp_gte": 40}), json!({"once": true}))])), Some("auto-plan-1")).unwrap();
+        let (_tx, rx) = mpsc::channel::<BattleRequest>();
+        let started = handle_auto_start(&td.daemon, &mut active, &bid, "auto-start-1").unwrap();
+        assert_eq!(started["auto_started"], json!(true), "{started}");
+        assert_eq!(started["auto"]["running"], json!(true));
+        // The actor normally runs this immediately after replying to the start request.
+        handle_auto_run(&td.daemon, &mut active, &rx, &bid);
+        let ab = active.as_ref().unwrap();
+        assert_eq!(ab.session.state(), BattleState::Paused, "auto stops paused once no open work remains");
+        assert!(ab.session.pause_verified() && !ab.session.auto_active());
+        assert!(!ab.auto.running);
+        assert_eq!(ab.auto.windows, 1);
+        assert_eq!(ab.auto.total_actions, 1);
+        assert_eq!(ab.auto.stop_reason.as_deref(), Some("no_open_rules_or_pending_actions"));
+        assert_eq!(io.swipes().len(), 2, "exactly one deploy");
+        assert_eq!(io.clicks().len(), 2, "resume + pause; no extra window");
+        assert!(io.paused());
+        let view = session_view(ab, true);
+        assert_eq!(view["auto"]["running"], json!(false));
+        assert_eq!(view["auto"]["stop_reason"], json!("no_open_rules_or_pending_actions"));
+        assert_eq!(plan_events(&td.daemon, &bid, "auto_started").len(), 1);
+        assert_eq!(plan_events(&td.daemon, &bid, "auto_window_started").len(), 1);
+        assert_eq!(plan_events(&td.daemon, &bid, "auto_window_finished").len(), 1);
+        assert_eq!(plan_events(&td.daemon, &bid, "auto_stopped").len(), 1);
+        assert_eq!(plan_events(&td.daemon, &bid, "plan_rule_fired").len(), 1);
+        // Replaying the start command returns the stored acceptance and never restarts the loop.
+        let replay = handle_auto_start(&td.daemon, &mut active, &bid, "auto-start-1").unwrap();
+        assert_eq!(replay["replayed"], json!(true));
+        assert_eq!(active.as_ref().unwrap().auto.windows, 1);
+        assert_eq!(io.swipes().len(), 2);
+        // Exhausted plan and empty queue: a fresh explicit start is refused (no idle spinning).
+        let e = handle_auto_start(&td.daemon, &mut active, &bid, "auto-start-2").expect_err("no open work");
+        assert_eq!(e.code, codes::PRECONDITION_FAILED, "{e:?}");
+        assert_eq!(active.as_ref().unwrap().session.state(), BattleState::Paused);
+    }
+
+    #[test]
+    fn auto_mode_is_off_by_default_and_requires_open_work() {
+        // Default policy: allow_battle_auto=false -> denied even though a valid plan exists.
+        let td = test_daemon(|_| {});
+        let io = Arc::new(FakeIo::new(true, Some(45), Some(0)));
+        let mut active = make_active(&td.daemon, io.clone());
+        let bid = active.as_ref().unwrap().battle_id.clone();
+        set_plan(&td.daemon, &mut active, Some(plan_doc(vec![deploy_rule("r", json!({"dp_gte": 10}), json!({"once": true}))])), None).unwrap();
+        let e = handle_auto_start(&td.daemon, &mut active, &bid, "auto-off-1").expect_err("auto disabled by default");
+        assert_eq!(e.code, codes::POLICY_DENIED, "{e:?}");
+        assert_eq!(e.details.as_ref().unwrap()["allow_battle_auto"], json!(false));
+        assert!(io.clicks().is_empty() && io.swipes().is_empty(), "denied auto start sends no input");
+        assert_eq!(active.as_ref().unwrap().session.state(), BattleState::Paused);
+        // Policy on but no plan/queued work -> PRECONDITION_FAILED, still no input or auto flag.
+        let td2 = test_daemon(|c| { c.policy.allow_battle_auto = true; });
+        let io2 = Arc::new(FakeIo::new(true, Some(45), Some(0)));
+        let mut active2 = make_active(&td2.daemon, io2.clone());
+        let bid2 = active2.as_ref().unwrap().battle_id.clone();
+        let e = handle_auto_start(&td2.daemon, &mut active2, &bid2, "auto-empty-1").expect_err("no work");
+        assert_eq!(e.code, codes::PRECONDITION_FAILED, "{e:?}");
+        assert!(io2.clicks().is_empty() && io2.swipes().is_empty());
+        assert!(!active2.as_ref().unwrap().session.auto_active());
+    }
+
+    #[test]
+    fn auto_mode_plan_modify_interrupts_then_pauses_first_and_requires_explicit_retry() {
+        let td = test_daemon(|c| {
+            c.policy.allow_battle_auto = true;
+            c.battle.auto_window_ms = 1000;
+            c.battle.auto_max_windows = 3;
+        });
+        let io = Arc::new(FakeIo::new(true, Some(50), Some(0)));
+        let mut active = make_active(&td.daemon, io.clone());
+        let bid = active.as_ref().unwrap().battle_id.clone();
+        set_plan(&td.daemon, &mut active, Some(plan_doc(vec![deploy_rule("never", json!({"kills_gte": 99}), json!({"once": true}))])), None).unwrap();
+        let (tx, rx) = mpsc::channel::<BattleRequest>();
+        let started = handle_auto_start(&td.daemon, &mut active, &bid, "auto-int-1").unwrap();
+        assert_eq!(started["auto_started"], json!(true));
+        let bid2 = bid.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            let (rtx, rrx) = mpsc::channel::<Result<Value, ErrorBody>>();
+            tx.send(BattleRequest::SetPlan { battle_id: bid2, plan: None, command_id: None, reply: rtx }).unwrap();
+            rrx.recv_timeout(Duration::from_secs(3)).expect("plan reply after pause")
+        });
+        let t0 = Instant::now();
+        handle_auto_run(&td.daemon, &mut active, &rx, &bid);
+        let elapsed = t0.elapsed();
+        assert!(elapsed < Duration::from_millis(900), "interrupt must stop before the window budget: {elapsed:?}");
+        let reply = handle.join().unwrap();
+        let err = reply.expect_err("plan modify is rejected after auto pauses first");
+        assert_eq!(err.code, codes::CONTROL_BUSY, "{err:?}");
+        assert_eq!(err.details.as_ref().unwrap()["auto_stopped_reason"], json!("plan_modify"));
+        assert_eq!(err.details.as_ref().unwrap()["state"], json!("paused"));
+        let ab = active.as_ref().unwrap();
+        assert_eq!(ab.session.state(), BattleState::Paused);
+        assert!(ab.session.pause_verified() && !ab.session.auto_active());
+        assert_eq!(ab.auto.stop_reason.as_deref(), Some("plan_modify"));
+        assert_eq!(ab.auto.windows, 1);
+        assert!(io.swipes().is_empty(), "no action was dispatched for a never-firing rule");
+        assert_eq!(io.clicks().len(), 2, "resume + pause");
+        assert!(io.paused());
+        assert!(ab.plan.is_some(), "the rejected modify request did not change the plan");
+        assert_eq!(ab.session.plan_version(), 2);
+        // Now paused: the caller can explicitly modify the plan and explicitly start auto again.
+        let cleared = set_plan(&td.daemon, &mut active, None, None).unwrap();
+        assert_eq!(cleared["active"], json!(false));
+    }
+
+    #[test]
+    fn auto_mode_action_failure_stops_auto_needs_attention_and_does_not_resume_after_ack() {
+        let td = test_daemon(|c| {
+            c.policy.allow_battle_auto = true;
+            c.battle.auto_window_ms = 3000;
+            c.battle.auto_max_windows = 3;
+            c.battle.action_timeout_ms = 500;
+            c.battle.pause_timeout_ms = 700;
+        });
+        let io = Arc::new(FakeIo::new(true, Some(50), Some(0)));
+        io.with(|s| { s.fail_drop = true; });
+        let mut active = make_active(&td.daemon, io.clone());
+        let bid = active.as_ref().unwrap().battle_id.clone();
+        set_plan(&td.daemon, &mut active, Some(plan_doc(vec![deploy_rule("deploy_red", json!({"dp_gte": 10}), json!({"once": true}))])), None).unwrap();
+        let (_tx, rx) = mpsc::channel::<BattleRequest>();
+        handle_auto_start(&td.daemon, &mut active, &bid, "auto-fail-1").unwrap();
+        handle_auto_run(&td.daemon, &mut active, &rx, &bid);
+        let ab = active.as_ref().unwrap();
+        assert_eq!(ab.session.state(), BattleState::NeedsAttention, "failure stops auto after pausing first");
+        assert!(ab.session.pause_verified() && !ab.session.auto_active());
+        assert!(!ab.auto.running);
+        assert_eq!(ab.auto.windows, 1, "no further windows after a failure");
+        assert_eq!(ab.auto.stop_reason.as_deref(), Some("failure:ACTION_NOT_VERIFIED"));
+        assert!(ab.error.as_ref().map(|e| e.code.as_str()) == Some(codes::ACTION_NOT_VERIFIED));
+        assert_eq!(io.swipes().len(), 2, "one attempted deploy, no retry");
+        assert_eq!(io.clicks().len(), 2, "resume + pause");
+        assert!(io.paused());
+        let finished = plan_events(&td.daemon, &bid, "auto_window_finished");
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0]["data"]["ok"], json!(false));
+        assert_eq!(finished[0]["data"]["state"], json!("needs_attention"));
+        // Acknowledge needs a verified pause and only returns to Paused; auto never resumes implicitly.
+        let ack = handle_acknowledge(&td.daemon, &mut active, &bid).unwrap();
+        assert_eq!(ack["acknowledged"], json!(true), "{ack}");
+        let ab = active.as_ref().unwrap();
+        assert_eq!(ab.session.state(), BattleState::Paused);
+        assert!(!ab.session.auto_active());
+        assert_eq!(io.clicks().len(), 2, "ack did not resume the battle");
+        assert_eq!(io.swipes().len(), 2);
+        // The failed plan is halted; a new explicit auto start has no open work and is refused.
+        let e = handle_auto_start(&td.daemon, &mut active, &bid, "auto-fail-2").expect_err("halted plan has no open work");
+        assert_eq!(e.code, codes::PRECONDITION_FAILED, "{e:?}");
+    }
+
+    #[test]
+    fn auto_mode_max_windows_stops_paused_and_pause_between_windows_keeps_auto_active() {
+        let td = test_daemon(|c| {
+            c.policy.allow_battle_auto = true;
+            c.battle.auto_window_ms = 1000;
+            c.battle.auto_max_windows = 2;
+        });
+        let io = Arc::new(FakeIo::new(true, Some(50), Some(0)));
+        let mut active = make_active(&td.daemon, io.clone());
+        let bid = active.as_ref().unwrap().battle_id.clone();
+        set_plan(&td.daemon, &mut active, Some(plan_doc(vec![deploy_rule("never", json!({"kills_gte": 99}), json!({"once": true}))])), None).unwrap();
+        let (_tx, rx) = mpsc::channel::<BattleRequest>();
+        handle_auto_start(&td.daemon, &mut active, &bid, "auto-maxw-1").unwrap();
+        let t0 = Instant::now();
+        handle_auto_run(&td.daemon, &mut active, &rx, &bid);
+        let elapsed = t0.elapsed();
+        let ab = active.as_ref().unwrap();
+        assert_eq!(ab.session.state(), BattleState::Paused);
+        assert!(ab.session.pause_verified() && !ab.session.auto_active());
+        assert_eq!(ab.auto.windows, 2, "max_windows cap enforced");
+        assert_eq!(ab.auto.stop_reason.as_deref(), Some("max_windows"));
+        assert_eq!(io.clicks().len(), 4, "two windows = resume+pause each");
+        assert!(io.swipes().is_empty());
+        assert!(elapsed >= Duration::from_millis(1800), "two 1000ms windows elapsed: {elapsed:?}");
+        assert_eq!(plan_events(&td.daemon, &bid, "auto_window_finished").len(), 2);
+        assert_eq!(plan_events(&td.daemon, &bid, "auto_stopped").len(), 1);
+        let finished = plan_events(&td.daemon, &bid, "auto_window_finished");
+        for e in &finished {
+            assert_eq!(e["data"]["ok"], json!(true));
+            assert_eq!(e["data"]["state"], json!("auto_running"), "a normal window ends paused-confirmed in auto_running");
+            assert_eq!(e["data"]["pause_verified"], json!(true));
+        }
     }
 }

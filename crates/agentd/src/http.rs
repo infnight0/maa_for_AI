@@ -406,6 +406,25 @@ fn handle(daemon: &Arc<Daemon>, auth: &AuthConfig, req: &HttpRequest) -> HttpRes
                 Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(enrich_battle_error(daemon, &id, command_id.as_deref(), e)),
             }
         }
+        // M4-5 continuous auto: separate explicit policy switch (default off). Start replies
+        // immediately once accepted; stop/pause/takeover interrupt the loop after pausing first.
+        ("POST", p) if p.starts_with("/v1/battles/") && p.ends_with("/auto/start") => {
+            if let Some(r) = need(2) { return r; }
+            let id = p.trim_start_matches("/v1/battles/").trim_end_matches("/auto/start").trim_end_matches('/').to_string();
+            let Some(command_id) = body_json.get("command_id").and_then(|v| v.as_str()).map(|s| s.to_string()) else {
+                return HttpResponse::err(enrich_battle_error(daemon, &id, None, ErrorBody::new(codes::INVALID_PARAMS, "auto/start 需要 command_id（幂等）").hint("显式连续自动模式必须带新的 command_id；重复同 id 只重放原启动结果")));
+            };
+            match battle::call(daemon, |reply| BattleRequest::AutoStart { battle_id: id.clone(), command_id: command_id.clone(), reply }, Duration::from_secs(30)) {
+                Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(enrich_battle_error(daemon, &id, Some(&command_id), e)),
+            }
+        }
+        ("POST", p) if p.starts_with("/v1/battles/") && p.ends_with("/auto/stop") => {
+            if let Some(r) = need(2) { return r; }
+            let id = p.trim_start_matches("/v1/battles/").trim_end_matches("/auto/stop").trim_end_matches('/').to_string();
+            match battle::call(daemon, |reply| BattleRequest::AutoStop { battle_id: id.clone(), reply }, Duration::from_secs(60)) {
+                Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(enrich_battle_error(daemon, &id, None, e)),
+            }
+        }
         ("POST", p) if p.starts_with("/v1/battles/") && p.ends_with("/acknowledge") => {
             if let Some(r) = need(2) { return r; }
             let id = p.trim_start_matches("/v1/battles/").trim_end_matches("/acknowledge").trim_end_matches('/').to_string();
@@ -564,6 +583,23 @@ pub fn build_capabilities(daemon: &Daemon) -> Value {
             "max_advance_ms": daemon.config.policy.max_advance_ms,
             "snapshot_schema": agent_protocol::battle::SNAPSHOT_SCHEMA,
             "snapshot_kinds": agent_protocol::battle::SNAPSHOT_KINDS,
+            "auto": {
+                "enabled": daemon.config.policy.allow_battle_manual && daemon.config.policy.allow_battle_auto,
+                "default": false,
+                "require_policy": "policy.allow_battle_manual=true AND policy.allow_battle_auto=true",
+                "start_endpoint": "POST /v1/battles/{id}/auto/start {command_id}",
+                "stop_endpoint": "POST /v1/battles/{id}/auto/stop",
+                "explicit_start_only": true,
+                "no_implicit_resume": true,
+                "window_ms": daemon.config.battle.auto_window_ms,
+                "max_actions_per_window": daemon.config.battle.auto_max_actions_per_window,
+                "max_windows": daemon.config.battle.auto_max_windows,
+                "conditions": battle_runtime::plan::RUNTIME_CONDITIONS,
+                "actions": battle_runtime::plan::RUNTIME_ACTIONS,
+                "interrupts": ["pause", "auto/stop", "set plan", "manual action", "any failure"],
+                "on_interrupt_or_failure": "stop auto, request pause and wait for fresh-frame confirmation first; never auto-resume; a new explicit auto/start is required",
+                "time_base": "same runtime active_ms as M4; paused time is excluded",
+            },
             "snapshot_timeline": {
                 "endpoint": "GET /v1/battles/{id}/snapshots?after_seq=0&limit=50&kind=periodic&expand=false",
                 "default": "summary + frame_artifact reference; expand=true returns full battle_snapshot.v1",
@@ -587,6 +623,7 @@ pub fn build_capabilities(daemon: &Daemon) -> Value {
                 "POST /v1/battles/{id}/pause", "POST /v1/battles/{id}/actions",
                 "POST /v1/battles/{id}/plan",
                 "POST /v1/battles/{id}/acknowledge", "POST /v1/battles/{id}/end",
+                "POST /v1/battles/{id}/auto/start", "POST /v1/battles/{id}/auto/stop",
                 "GET /v1/battles/{id}/events", "GET /v1/battles/{id}/snapshots"
             ],
             "semantic_actions": if daemon.config.battle.deploy_profile.is_some() { json!(["deploy"]) } else { json!([]) },
@@ -627,7 +664,7 @@ pub fn build_capabilities(daemon: &Daemon) -> Value {
                 "ACTION_NOT_VERIFIED", "TRIGGER_TIMEOUT", "BATTLE_ALREADY_ENDED", "PRECONDITION_FAILED",
                 "PLAN_REJECTED", "CAPABILITY_UNAVAILABLE", "CALIBRATION_INVALID"
             ],
-            "note": "低层截图/点击/滑动只在 agentd/core-host 内部使用；AI 只提交语义动作（operator/tile/direction）与 battle-plan.v1 规则。动作在 advance 窗口内执行并逐步验证；规则只在显式 advance 窗口内求值，连续自动模式未启用。M5 周期快照默认关闭（sampling_ms=0），时间线默认只返回摘要；干员/敌人位置、血量、技能与再部署字段为 unresolved"
+            "note": "低层截图/点击/滑动只在 agentd/core-host 内部使用；AI 只提交语义动作（operator/tile/direction）与 battle-plan.v1 规则。动作在 advance 窗口内执行并逐步验证；规则在显式 advance 窗口内求值；连续自动模式（M4-5）需 policy.allow_battle_manual+allow_battle_auto 同时开启并显式 auto/start，默认关闭，任何计划修改/人工动作/暂停/失败都先停止并确认暂停，不提供隐式恢复。M5 周期快照默认关闭（sampling_ms=0），时间线默认只返回摘要；干员/敌人位置、血量、技能与再部署字段为 unresolved"
         },
         "knowledge": daemon.knowledge.status(),
     })
