@@ -1,6 +1,7 @@
 //! Versioned public types shared by the CLI, MCP adapter, daemon and core adapter.
 //! Nothing in this crate knows about MaaCore or `maa-cli` internals.
 
+pub mod battle;
 pub mod config;
 pub mod envelope;
 pub mod error;

@@ -14,6 +14,7 @@ use agent_protocol::util::{new_id, now_rfc3339};
 use serde_json::{json, Value};
 
 use crate::engine::Daemon;
+use crate::battle::{self, BattleRequest};
 use crate::store::InsertOutcome;
 
 pub struct HttpRequest {
@@ -283,6 +284,91 @@ fn handle(daemon: &Arc<Daemon>, auth: &AuthConfig, req: &HttpRequest) -> HttpRes
             });
             HttpResponse::ok(json!({ "shutting_down": true }))
         }
+        // ---------- P2 manual battle control ----------
+        ("POST", "/v1/battles") => {
+            if let Some(r) = need(2) { return r; }
+            if !body_json.is_object() { return HttpResponse::err(ErrorBody::new(codes::INVALID_PARAMS, "请求体必须是 JSON 对象（可为空对象）")); }
+            match battle::call(daemon, |reply| BattleRequest::Attach { reply }, Duration::from_secs(120)) {
+                Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(e),
+            }
+        }
+        ("GET", "/v1/battles") => {
+            match daemon.store.battle_list(50) {
+                Ok(items) => HttpResponse::ok(json!({ "items": items })),
+                Err(e) => HttpResponse::err(e),
+            }
+        }
+        ("GET", p) if p.starts_with("/v1/battles/") && p.ends_with("/events") => {
+            let id = p.trim_start_matches("/v1/battles/").trim_end_matches("/events").trim_end_matches('/');
+            let after_seq = req.query.get("after_seq").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            match daemon.store.battle_events(id, after_seq) {
+                Ok(events) => HttpResponse::ok(json!({ "battle_id": id, "after_seq": after_seq, "events": events })),
+                Err(e) => HttpResponse::err(e),
+            }
+        }
+        ("GET", p) if p.starts_with("/v1/battles/") && !p.ends_with('/') && !p.ends_with("/snapshot") && !p.ends_with("/advance") && !p.ends_with("/pause") && !p.ends_with("/actions") && !p.ends_with("/end") && !p.ends_with("/acknowledge") => {
+            let id = p.trim_start_matches("/v1/battles/");
+            match daemon.store.battle_row(id) {
+                Ok(Some(v)) => HttpResponse::ok(v),
+                Ok(None) => HttpResponse::err(ErrorBody::new(codes::NOT_FOUND, format!("战斗会话 {id} 不存在"))),
+                Err(e) => HttpResponse::err(e),
+            }
+        }
+        ("POST", p) if p.starts_with("/v1/battles/") && p.ends_with("/snapshot") => {
+            if let Some(r) = need(2) { return r; }
+            let id = p.trim_start_matches("/v1/battles/").trim_end_matches("/snapshot").trim_end_matches('/').to_string();
+            let fresh = body_json.get("fresh").and_then(|v| v.as_bool()).unwrap_or(true);
+            match battle::call(daemon, |reply| BattleRequest::Snapshot { battle_id: id, fresh, reply }, Duration::from_secs(60)) {
+                Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(e),
+            }
+        }
+        ("POST", p) if p.starts_with("/v1/battles/") && p.ends_with("/advance") => {
+            if let Some(r) = need(2) { return r; }
+            let id = p.trim_start_matches("/v1/battles/").trim_end_matches("/advance").trim_end_matches('/').to_string();
+            let budget = body_json.get("budget_ms").and_then(|v| v.as_u64());
+            let Some(budget_ms) = budget else {
+                return HttpResponse::err(ErrorBody::new(codes::INVALID_PARAMS, "advance 需要正整数 budget_ms"));
+            };
+            let Some(command_id) = body_json.get("command_id").and_then(|v| v.as_str()).map(|s| s.to_string()) else {
+                return HttpResponse::err(ErrorBody::new(codes::INVALID_PARAMS, "advance 需要 command_id（用于幂等）"));
+            };
+            let timeout = Duration::from_millis(budget_ms.min(600_000) + 120_000);
+            match battle::call(daemon, |reply| BattleRequest::Advance { battle_id: id, budget_ms, command_id, reply }, timeout) {
+                Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(e),
+            }
+        }
+        ("POST", p) if p.starts_with("/v1/battles/") && p.ends_with("/pause") => {
+            if let Some(r) = need(2) { return r; }
+            let id = p.trim_start_matches("/v1/battles/").trim_end_matches("/pause").trim_end_matches('/').to_string();
+            match battle::call(daemon, |reply| BattleRequest::Pause { battle_id: id, reply }, Duration::from_secs(60)) {
+                Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(e),
+            }
+        }
+        ("POST", p) if p.starts_with("/v1/battles/") && p.ends_with("/actions") => {
+            if let Some(r) = need(2) { return r; }
+            let id = p.trim_start_matches("/v1/battles/").trim_end_matches("/actions").trim_end_matches('/').to_string();
+            let Some(command_id) = body_json.get("command_id").and_then(|v| v.as_str()).map(|s| s.to_string()) else {
+                return HttpResponse::err(ErrorBody::new(codes::INVALID_PARAMS, "动作需要 command_id（用于幂等）"));
+            };
+            let action = body_json.clone();
+            match battle::call(daemon, |reply| BattleRequest::Action { battle_id: id, action, command_id, reply }, Duration::from_secs(30)) {
+                Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(e),
+            }
+        }
+        ("POST", p) if p.starts_with("/v1/battles/") && p.ends_with("/acknowledge") => {
+            if let Some(r) = need(2) { return r; }
+            let id = p.trim_start_matches("/v1/battles/").trim_end_matches("/acknowledge").trim_end_matches('/').to_string();
+            match battle::call(daemon, |reply| BattleRequest::Acknowledge { battle_id: id, reply }, Duration::from_secs(60)) {
+                Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(e),
+            }
+        }
+        ("POST", p) if p.starts_with("/v1/battles/") && p.ends_with("/end") => {
+            if let Some(r) = need(2) { return r; }
+            let id = p.trim_start_matches("/v1/battles/").trim_end_matches("/end").trim_end_matches('/').to_string();
+            match battle::call(daemon, |reply| BattleRequest::End { battle_id: id, reply }, Duration::from_secs(60)) {
+                Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(e),
+            }
+        }
         _ => HttpResponse::err(ErrorBody::new(codes::NOT_FOUND, format!("未知接口 {method} {path}"))),
     }
 }
@@ -305,7 +391,7 @@ fn create_job(daemon: &Daemon, workflow: &str, params: Value, idem_key: Option<S
 pub fn build_status(daemon: &Daemon) -> Value {
     let info = daemon.core_info.lock().unwrap().clone();
     let (queued, running) = daemon.store.counts().unwrap_or((0, 0));
-    let lease = daemon.lease.lock().unwrap().clone();
+    let lease = daemon.lease_owner();
     let lock = daemon.lock_file.as_ref();
     let lock_present = lock.is_some();
     let core_process = daemon.core.lock().unwrap().as_ref().map(|h| h.exec.is_alive()).unwrap_or(false);
@@ -375,6 +461,29 @@ pub fn build_capabilities(daemon: &Daemon) -> Value {
         "mcp_tools": tools,
         "raw_actions": {"available": false, "reason": "原始点击默认不向模型开放（policy.allow_raw_actions=false）"},
         "policy": daemon.config.policy,
+        "battle": {
+            "enabled": daemon.config.policy.allow_battle_manual,
+            "max_advance_ms": daemon.config.policy.max_advance_ms,
+            "snapshot_schema": agent_protocol::battle::SNAPSHOT_SCHEMA,
+            "endpoints": [
+                "POST /v1/battles", "GET /v1/battles", "GET /v1/battles/{id}",
+                "POST /v1/battles/{id}/snapshot", "POST /v1/battles/{id}/advance",
+                "POST /v1/battles/{id}/pause", "POST /v1/battles/{id}/actions",
+                "POST /v1/battles/{id}/acknowledge", "POST /v1/battles/{id}/end",
+                "GET /v1/battles/{id}/events"
+            ],
+            "semantic_actions": if daemon.config.battle.deploy_profile.is_some() { json!(["deploy"]) } else { json!([]) },
+            "deploy_profile": daemon.config.battle.deploy_profile.as_ref().map(|p| json!({
+                "stage": p.stage, "operator": p.operator, "tile": p.tile, "direction": p.direction
+            })),
+            "raw_click_exposed": false,
+            "errors": [
+                "BATTLE_SESSION_ACTIVE", "BATTLE_NOT_PAUSED", "PAUSE_UNAVAILABLE", "PAUSE_UNCONFIRMED",
+                "ADVANCE_REQUIRED", "ADVANCE_TOO_LONG", "CONTROL_BUSY", "OBSERVATION_LOST",
+                "ACTION_NOT_VERIFIED", "TRIGGER_TIMEOUT", "BATTLE_ALREADY_ENDED", "PRECONDITION_FAILED"
+            ],
+            "note": "低层截图/点击/滑动只在 agentd/core-host 内部使用；AI 只提交语义动作（operator/tile/direction）。动作在 advance 窗口内执行并逐步验证"
+        },
         "knowledge": daemon.knowledge.status(),
     })
 }

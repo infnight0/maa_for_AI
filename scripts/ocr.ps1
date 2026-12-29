@@ -1,7 +1,7 @@
 # Windows.Media.Ocr helper used by maa-agent's Observe reader.
 # ASCII-only on purpose: Windows PowerShell 5.1 reads BOM-less files as the ANSI code page.
 # Output: one JSON object { width, height, lines:[{x,y,w,h,text}], crops:{name:[...]}, lang }
-param([string]$Path = '', [string]$Lang = 'zh-Hans-CN', [string]$CropsJson = '', [switch]$ProbeOnly)
+param([string]$Path = '', [string]$Lang = 'zh-Hans-CN', [string]$CropsJson = '', [switch]$ProbeOnly, [switch]$SkipFull)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
@@ -76,7 +76,7 @@ if ($ProbeOnly) {
 if (-not $Path) { Write-Error 'Path is required'; exit 3 }
 $src = [System.Drawing.Image]::FromFile($Path)
 try {
-  $full = Invoke-BitmapOcr $src
+  if ($SkipFull) { $full = @() } else { $full = Invoke-BitmapOcr $src }
   $crops = [ordered]@{}
   if ($CropsJson -and $CropsJson.Trim().Length -gt 0) {
     $specs = $CropsJson | ConvertFrom-Json  # array stays an array; do not wrap with @() (PS 5.1 would nest it)

@@ -1,8 +1,8 @@
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use agent_protocol::error::{codes, ErrorBody};
@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 const EMBEDDED_OCR_SCRIPT: &str = include_str!("../../../scripts/ocr.ps1");
+const EMBEDDED_OCR_SERVER: &str = include_str!("../../../scripts/ocr_server.ps1");
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct OcrLine {
@@ -132,6 +133,136 @@ pub fn ensure_ocr_script(home: &Path, configured: &str) -> PathBuf {
         let _ = std::fs::write(&path, EMBEDDED_OCR_SCRIPT);
     }
     path
+}
+
+/// Materialize the persistent battle OCR helper at <home>/config/ocr_server.ps1.
+pub fn ensure_ocr_server(home: &Path) -> PathBuf {
+    let path = home.join("config").join("ocr_server.ps1");
+    let up_to_date = std::fs::read_to_string(&path).map(|s| s == EMBEDDED_OCR_SERVER).unwrap_or(false);
+    if !up_to_date {
+        if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
+        let _ = std::fs::write(&path, EMBEDDED_OCR_SERVER);
+    }
+    path
+}
+
+struct OcrServerProc {
+    child: Child,
+    stdin: ChildStdin,
+    rx: mpsc::Receiver<String>,
+    next_id: u64,
+}
+
+static OCR_SERVER: OnceLock<Mutex<Option<OcrServerProc>>> = OnceLock::new();
+
+fn parse_ocr_json(v: &Value) -> OcrOutput {
+    let mut crops_out = HashMap::new();
+    if let Some(obj) = v.get("crops").and_then(|c| c.as_object()) {
+        for (k, val) in obj { crops_out.insert(k.clone(), normalize_lines(val)); }
+    }
+    OcrOutput {
+        width: v.get("width").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+        height: v.get("height").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+        lines: normalize_lines(v.get("lines").unwrap_or(&Value::Null)),
+        crops: crops_out,
+    }
+}
+
+fn spawn_ocr_server(script: &Path, language: &str) -> Result<OcrServerProc, ErrorBody> {
+    let mut cmd = Command::new("powershell.exe");
+    cmd.arg("-NoProfile").arg("-NonInteractive").arg("-ExecutionPolicy").arg("Bypass")
+        .arg("-File").arg(script).arg("-Lang").arg(language)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().map_err(|e| ErrorBody::new(codes::OCR_UNCERTAIN, format!("无法启动常驻 OCR 助手: {e}"))
+        .hint("确认 Windows PowerShell 5.1 与 Windows OCR 语言包可用"))?;
+    let stdin = child.stdin.take().ok_or_else(|| ErrorBody::new(codes::OCR_UNCERTAIN, "无法取得 OCR stdin"))?;
+    let stdout = child.stdout.take().ok_or_else(|| ErrorBody::new(codes::OCR_UNCERTAIN, "无法取得 OCR stdout"))?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new().name("ocr-server-reader".into()).spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(l) = line else { break };
+            if tx.send(l).is_err() { break; }
+        }
+    }).map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, format!("无法启动 OCR 读取线程: {e}")))?;
+    Ok(OcrServerProc { child, stdin, rx, next_id: 1 })
+}
+
+/// Run OCR through a persistent helper process (engine initialized once). Each call is a small
+/// region OCR (~0.4s measured) instead of a ~7s PowerShell/engine cold start per frame.
+pub fn run_ocr_persistent(script: &Path, language: &str, image_path: &Path, crops: &[CropSpec]) -> Result<OcrOutput, ErrorBody> {
+    #[cfg(not(windows))]
+    {
+        let _ = (script, language, image_path, crops);
+        return Err(ErrorBody::new(codes::UNSUPPORTED, "常驻 OCR 助手仅支持 Windows"));
+    }
+    #[cfg(windows)]
+    {
+        let cell = OCR_SERVER.get_or_init(|| Mutex::new(None));
+        let mut guard = cell.lock().unwrap();
+        let crops_json: Vec<Value> = crops.iter().map(|c| json!({"name": c.name, "x": c.x, "y": c.y, "w": c.w, "h": c.h, "scale": c.scale})).collect();
+        let mut last_err: Option<ErrorBody> = None;
+        for _attempt in 0..2 {
+            if guard.is_none() {
+                match spawn_ocr_server(script, language) {
+                    Ok(p) => *guard = Some(p),
+                    Err(e) => { last_err = Some(e); continue; }
+                }
+            }
+            let id;
+            {
+                let srv = guard.as_mut().unwrap();
+                id = srv.next_id;
+                srv.next_id += 1;
+                let req = serde_json::to_string(&json!({
+                    "id": id, "path": image_path.to_string_lossy(), "lang": language, "full": false, "crops": crops_json,
+                })).unwrap_or_default();
+                if srv.stdin.write_all(req.as_bytes()).and_then(|_| srv.stdin.write_all(b"\n")).and_then(|_| srv.stdin.flush()).is_err() {
+                    if let Some(mut s) = guard.take() { let _ = s.child.kill(); let _ = s.child.wait(); }
+                    last_err = Some(ErrorBody::new(codes::OCR_UNCERTAIN, "常驻 OCR 助手写入失败").retryable(true));
+                    continue;
+                }
+            }
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let now = Instant::now();
+                if now >= deadline {
+                    if let Some(mut s) = guard.take() { let _ = s.child.kill(); let _ = s.child.wait(); }
+                    return Err(ErrorBody::new(codes::OCR_UNCERTAIN, "常驻 OCR 助手 30 秒未返回").retryable(true));
+                }
+                let recv = guard.as_ref().unwrap().rx.recv_timeout(deadline - now);
+                let line = match recv {
+                    Ok(l) => l,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if let Some(mut s) = guard.take() { let _ = s.child.kill(); let _ = s.child.wait(); }
+                        return Err(ErrorBody::new(codes::OCR_UNCERTAIN, "常驻 OCR 助手超时").retryable(true));
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        if let Some(mut s) = guard.take() { let _ = s.child.kill(); let _ = s.child.wait(); }
+                        last_err = Some(ErrorBody::new(codes::OCR_UNCERTAIN, "常驻 OCR 助手已退出").retryable(true));
+                        break;
+                    }
+                };
+                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue; };
+                if v.get("ready").is_some() { continue; }
+                if v.get("id").and_then(|x| x.as_i64()) != Some(id as i64) { continue; }
+                if let Some(err) = v.get("error").and_then(|x| x.as_str()) {
+                    if err.contains("NO_OCR_ENGINE") {
+                        return Err(ErrorBody::new(codes::OCR_UNCERTAIN, "Windows OCR 没有可用的识别引擎")
+                            .hint("安装 zh-Hans-CN OCR 语言包，或检查 Windows.Media.Ocr 是否可用"));
+                    }
+                    return Err(ErrorBody::new(codes::OCR_UNCERTAIN, format!("OCR 助手错误: {err}")));
+                }
+                return Ok(parse_ocr_json(&v));
+            }
+        }
+        Err(last_err.unwrap_or_else(|| ErrorBody::new(codes::OCR_UNCERTAIN, "常驻 OCR 助手不可用")))
+    }
 }
 
 fn normalize_text(s: &str) -> String {

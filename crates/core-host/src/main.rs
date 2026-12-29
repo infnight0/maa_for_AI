@@ -33,6 +33,7 @@ type FnConnect = unsafe extern "C" fn(AsstHandle, *const c_char, *const c_char, 
 type FnScreencap = unsafe extern "C" fn(AsstHandle, u8) -> i32;
 type FnGetImage = unsafe extern "C" fn(AsstHandle, *mut c_void, u64) -> u64;
 type FnGetVersion = unsafe extern "C" fn() -> *const c_char;
+type FnClick = unsafe extern "C" fn(AsstHandle, i32, i32) -> i32;
 
 /// Load MaaCore with its own directory searched for dependent DLLs.
 /// A plain `LoadLibraryExW(path, NULL, 0)` fails with error 126 when the process's
@@ -69,6 +70,7 @@ struct Core {
     async_screencap: FnScreencap,
     get_image: FnGetImage,
     get_version: FnGetVersion,
+    async_click: FnClick,
 }
 
 unsafe fn sym<T>(lib: &libloading::Library, name: &[u8]) -> Result<T, ErrorBody>
@@ -106,6 +108,7 @@ impl Core {
                 async_screencap: sym(&lib, b"AsstAsyncScreencap\0")?,
                 get_image: sym(&lib, b"AsstGetImage\0")?,
                 get_version: sym(&lib, b"AsstGetVersion\0")?,
+                async_click: sym(&lib, b"AsstAsyncClick\0")?,
                 _lib: lib,
             })
         }
@@ -193,6 +196,10 @@ struct Host {
     session: Option<Session>,
     ocr_observed: Option<String>,
     ocr_verified: bool,
+    /// ADB connection last requested through `connect`; used only for the low-level swipe
+    /// primitive (MaaCore C ABI has no generic swipe entry point).
+    last_adb: Option<String>,
+    last_address: Option<String>,
 }
 
 impl Host {
@@ -351,6 +358,8 @@ impl Host {
                         .retryable(true).hint("检查模拟器是否运行、ADB 路径和端口（MAA_HOME/config/agentd.json 的 device 配置）"));
                 }
                 let connected = unsafe { (core.connected)(handle) != 0 };
+                self.last_adb = Some(adb.to_string());
+                self.last_address = Some(address.to_string());
                 Ok(json!({"connected": connected, "address": address}))
             }
             "submit_tasks" => {
@@ -454,6 +463,60 @@ impl Host {
                 }
                 Ok(json!({"closed": true}))
             }
+            "click" => {
+                let Some(handle) = self.session.as_ref().map(|s| s.handle) else { return Err(ErrorBody::new(codes::CORE_UNAVAILABLE, "尚未 open_session")); };
+                let core = self.ensure_core()?;
+                let x = req.get("x").and_then(|v| v.as_i64()).ok_or_else(|| ErrorBody::new(codes::INVALID_PARAMS, "click.x 必须是整数"))? as i32;
+                let y = req.get("y").and_then(|v| v.as_i64()).ok_or_else(|| ErrorBody::new(codes::INVALID_PARAMS, "click.y 必须是整数"))? as i32;
+                if !(0..1280).contains(&x) || !(0..720).contains(&y) {
+                    return Err(ErrorBody::new(codes::INVALID_PARAMS, format!("click 坐标超出 1280x720 画面: ({x},{y})")));
+                }
+                let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("auto");
+                let started = Instant::now();
+                if method != "adb" {
+                    let id = unsafe { (core.async_click)(handle, x, y) };
+                    if id > 0 {
+                        return Ok(json!({"x": x, "y": y, "method": "asst_async_click", "task_id": id, "latency_ms": started.elapsed().as_millis() as u64}));
+                    }
+                    if method == "asst_async_click" {
+                        return Err(ErrorBody::new(codes::CAPABILITY_UNAVAILABLE, format!("AsstAsyncClick 返回 {id}（点击未发出）"))
+                            .hint("检查设备连接与触摸模式；可尝试 method=adb"));
+                    }
+                }
+                if method == "asst_async_click" {
+                    return Err(ErrorBody::new(codes::INVALID_PARAMS, "未知 click method"));
+                }
+                let adb = self.last_adb.clone().ok_or_else(|| ErrorBody::new(codes::CORE_UNAVAILABLE, "尚未 connect，无法使用 ADB 点击"))?;
+                let address = self.last_address.clone().unwrap_or_default();
+                let out = std::process::Command::new(&adb).args(["-s", &address, "shell", "input", "tap", &x.to_string(), &y.to_string()]).output()
+                    .map_err(|e| ErrorBody::new(codes::ADB_UNAVAILABLE, format!("无法启动 ADB 点击: {e}")))?;
+                if !out.status.success() {
+                    return Err(ErrorBody::new(codes::ADB_UNAVAILABLE, format!("ADB input tap 失败: {}", String::from_utf8_lossy(&out.stderr))));
+                }
+                Ok(json!({"x": x, "y": y, "method": "adb_input", "task_id": null, "latency_ms": started.elapsed().as_millis() as u64}))
+            }
+            "swipe" => {
+                let Some(_handle) = self.session.as_ref().map(|s| s.handle) else { return Err(ErrorBody::new(codes::CORE_UNAVAILABLE, "尚未 open_session")); };
+                let get = |k: &str| -> Result<i32, ErrorBody> {
+                    req.get(k).and_then(|v| v.as_i64()).map(|v| v as i32).ok_or_else(|| ErrorBody::new(codes::INVALID_PARAMS, format!("swipe.{k} 必须是整数")))
+                };
+                let (x1, y1, x2, y2) = (get("x1")?, get("y1")?, get("x2")?, get("y2")?);
+                let duration_ms = req.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(200);
+                for (x, y) in [(x1, y1), (x2, y2)] {
+                    if !(0..1280).contains(&x) || !(0..720).contains(&y) {
+                        return Err(ErrorBody::new(codes::INVALID_PARAMS, format!("swipe 坐标超出 1280x720 画面: ({x},{y})")));
+                    }
+                }
+                let adb = self.last_adb.clone().ok_or_else(|| ErrorBody::new(codes::CORE_UNAVAILABLE, "尚未 connect，无法使用 ADB 滑动"))?;
+                let address = self.last_address.clone().unwrap_or_default();
+                let started = Instant::now();
+                let out = std::process::Command::new(&adb).args(["-s", &address, "shell", "input", "swipe", &x1.to_string(), &y1.to_string(), &x2.to_string(), &y2.to_string(), &duration_ms.to_string()]).output()
+                    .map_err(|e| ErrorBody::new(codes::ADB_UNAVAILABLE, format!("无法启动 ADB 滑动: {e}")))?;
+                if !out.status.success() {
+                    return Err(ErrorBody::new(codes::ADB_UNAVAILABLE, format!("ADB input swipe 失败: {}", String::from_utf8_lossy(&out.stderr))));
+                }
+                Ok(json!({"x1": x1, "y1": y1, "x2": x2, "y2": y2, "duration_ms": duration_ms, "method": "adb_input", "latency_ms": started.elapsed().as_millis() as u64}))
+            }
             other => Err(ErrorBody::new(codes::INVALID_PARAMS, format!("未知命令 `{other}`"))),
         }
     }
@@ -527,7 +590,7 @@ fn main() {
         }
         return;
     }
-    let mut host = Host { dll_path, core: None, user_dir: None, resource_dirs: Vec::new(), static_options: StaticOptionsReq::default(), session: None, ocr_observed: None, ocr_verified: false };
+    let mut host = Host { dll_path, core: None, user_dir: None, resource_dirs: Vec::new(), static_options: StaticOptionsReq::default(), session: None, ocr_observed: None, ocr_verified: false, last_adb: None, last_address: None };
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };

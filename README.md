@@ -130,6 +130,9 @@ maa-agent [--home DIR] [--pretty] <command>
   daemon start|stop|status|reset-backends
   validate-plan FILE
   validate-battle-plan FILE
+  battle attach|status [ID]|snapshot [ID] [--cached]|pause [ID]|ack [ID]|end [ID]|list
+  battle advance [ID] --budget-ms N --command-id ID
+  battle deploy [ID] --operator NAME --tile X,Y --direction D --command-id ID
 ```
 
 `run` 与 `observe` 会立即返回 `job_id`；`--wait N` 最多阻塞 N 秒，超时**不会**取消任务。`job get` 返回 `status`、`progress`、`outcome`、`result`、`error` 与 `artifacts`。
@@ -163,6 +166,37 @@ maa-agent [--home DIR] [--pretty] <command>
 ## 任务状态与恢复
 
 状态取值：`queued` / `running` / `succeeded` / `partial` / `failed` / `cancelled` / `interrupted` / `needs_review`。
+
+## 手动战斗（P2，M0–M3 纵切）
+
+交互式接管一场**已人工进入**的战斗；默认关闭（`policy.allow_battle_manual=false`），不会自动进场、编队或连续运行。
+
+- `battle attach`：获取设备租约并接管当前战斗；运行中先点击暂停，只有新截图识别到暂停画面（`PAUSE`/“暂停中”，置信度≥阈值）后才返回 `paused` + `battle_snapshot.v1`；否则返回 `PAUSE_UNCONFIRMED`/`OBSERVATION_LOST` 并释放租约。
+- `battle snapshot [--cached]`：只读取得新鲜快照（不改变推进状态）；承诺字段为 `mode`、`pause_verified`、`dp`、`kills`、可见时的 `speed`/`life_points`，读不到即 `unresolved`（战斗界面没有游戏内时钟，`game_time` 恒为 unresolved）。
+- `battle deploy --operator ... --tile ... --direction ...`：语义动作，暂停中**只排队**并返回 `ADVANCE_REQUIRED`，不发送地面点击；随下一次 `advance` 窗口执行（首版只支持 `battle.deploy_profile` 里标定的一个 1-7 干员/格子/方向）。
+- `battle advance --budget-ms N --command-id ID`：解除暂停、按预算运行（窗口内执行已排队动作并逐步验证）、预算到点或提前暂停时点击暂停并等新帧确认后再返回；调用方断开仍会在预算结束时自动暂停。报告含 `requested_ms/wall_ms/observed_game_ms/overshoot_ms/pause_verified/time_precision` 与动作步骤。任何动作验证失败都会停止后续步骤、请求暂停并进入 `needs_attention`/`ACTION_NOT_VERIFIED`，不自动重试已发出的点击。
+- `battle pause`（幂等，推进中可提前暂停）、`battle ack`（`needs_attention`/`pause_unconfirmed` 下在画面确认暂停后恢复）、`battle end`（记录最终暂停事实后释放租约）、`battle events`。
+- 会话初始/修改型命令都受状态机约束，`command_id` 幂等（重复 advance 返回原报告，不重复推进/点击）；普通任务与战斗会话共享真正的 `DeviceLease`，互斥使用设备。
+- 配置示例（`config/agentd.json`）：
+
+```json
+{
+  "policy": { "allow_battle_manual": true, "max_advance_ms": 15000 },
+  "battle": {
+    "min_pause_confidence": 0.8,
+    "pause_timeout_ms": 6000,
+    "input_method": "auto",
+    "action_timeout_ms": 8000,
+    "deploy_profile": {
+      "stage": "1-7", "operator": "红", "tile": [6, 5], "direction": "right",
+      "card_px": [65, 650], "tile_px": [850, 500], "direction_px": [990, 500],
+      "tap_confirm": false, "min_dp": 7
+    }
+  }
+}
+```
+
+标定是固定 1280×720、固定编队/卡片布局的**首版范围**（12 张卡片时红在首位 [65,650]），不是通用选人。底层截图/点击/滑动只在 core-host 与 agentd 内部使用，不向 AI 暴露像素坐标；战斗观察与推进实现记录见 [docs/p2-spike.md](docs/p2-spike.md)。
 
 | 场景 | 结果 |
 | --- | --- |
@@ -232,8 +266,15 @@ maa-agent [--home DIR] [--pretty] <command>
 | `POST /v1/device/start` / `/stop` | admin | 启动 / 停止由本控制面接管的设备 |
 | `POST /v1/backends/reset` | admin | 清除失败后端记录并重置 core-host 后端选择 |
 | `POST /v1/shutdown` | admin | 关闭守护进程 |
+| `POST /v1/battles` | execute | 接管当前战斗（运行中先暂停并确认） |
+| `GET /v1/battles` / `GET /v1/battles/{id}` / `/{id}/events?after_seq=` | read | 会话列表 / 状态 / 事件 |
+| `POST /v1/battles/{id}/snapshot` | execute | 取得新鲜快照（`{"fresh":false}` 只读缓存） |
+| `POST /v1/battles/{id}/advance` | execute | `{budget_ms, command_id}`，自动暂停后返回报告 |
+| `POST /v1/battles/{id}/pause` | execute | 幂等暂停；推进中可提前暂停 |
+| `POST /v1/battles/{id}/actions` | execute | 语义动作（首版 deploy）；暂停中排队并返回 `ADVANCE_REQUIRED` |
+| `POST /v1/battles/{id}/acknowledge` / `/end` | execute | 确认并恢复 / 结束并释放租约 |
 
-响应统一为 `{ok, data, error?, meta:{api_version, request_id}}`。错误体包含 `{code, message, retryable, hint?, evidence?, next_actions?, details?}`。常见错误码：`ADB_UNAVAILABLE`、`GAME_NOT_READY`、`OCR_UNCERTAIN`、`STAGE_UNAVAILABLE`、`INSUFFICIENT_SANITY`、`ROSTER_MISSING`、`COPILOT_REQUIREMENTS_UNMET`、`ASSET_VERSION_MISMATCH`、`JOB_BUSY`、`TASK_TIMEOUT`、`POLICY_DENIED`、`JOB_INTERRUPTED`、`CAPABILITY_UNAVAILABLE`、`IDEMPOTENCY_CONFLICT`、`TASK_INCOMPLETE`、`CORE_CRASHED`、`LOGIN_REQUIRED`。
+响应统一为 `{ok, data, error?, meta:{api_version, request_id}}`。错误体包含 `{code, message, retryable, hint?, evidence?, next_actions?, details?}`。常见错误码：`ADB_UNAVAILABLE`、`GAME_NOT_READY`、`OCR_UNCERTAIN`、`STAGE_UNAVAILABLE`、`INSUFFICIENT_SANITY`、`ROSTER_MISSING`、`COPILOT_REQUIREMENTS_UNMET`、`ASSET_VERSION_MISMATCH`、`JOB_BUSY`、`TASK_TIMEOUT`、`POLICY_DENIED`、`JOB_INTERRUPTED`、`CAPABILITY_UNAVAILABLE`、`IDEMPOTENCY_CONFLICT`、`TASK_INCOMPLETE`、`CORE_CRASHED`、`LOGIN_REQUIRED`；战斗相关：`BATTLE_SESSION_ACTIVE`、`BATTLE_NOT_PAUSED`、`PAUSE_UNAVAILABLE`、`PAUSE_UNCONFIRMED`、`ADVANCE_REQUIRED`、`ADVANCE_TOO_LONG`、`CONTROL_BUSY`、`OBSERVATION_LOST`、`ACTION_NOT_VERIFIED`、`TRIGGER_TIMEOUT`、`BATTLE_ALREADY_ENDED`、`PRECONDITION_FAILED`。
 
 ## MCP（`maa-mcp`）
 
@@ -300,6 +341,8 @@ scripts/ocr.ps1          Windows OCR 助手（内嵌到 agentd，并在 setup �
 ```
 
 依赖方向：CLI / MCP → 本地 HTTP 控制面（agentd）→ `CoreExecutor` → core-host → MaaCore。控制面与工作流不依赖 `maa-cli` 的 crate 或 `maa-core` 包装类型。
+
+P2 手动战斗的实现顺序、接口和验收见 [P2 手动战斗实现规划](docs/p2-manual-battle-plan.md)。
 
 ## 已知限制
 

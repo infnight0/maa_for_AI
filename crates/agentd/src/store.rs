@@ -73,6 +73,26 @@ impl Store {
                 skill_level INTEGER, potential INTEGER, own INTEGER NOT NULL DEFAULT 1, data TEXT NOT NULL, observed_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS roster_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS battles (
+                id TEXT PRIMARY KEY, state TEXT NOT NULL, pause_verified INTEGER NOT NULL DEFAULT 0,
+                active INTEGER NOT NULL DEFAULT 0, session TEXT NOT NULL, error TEXT, created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL, ended_at TEXT, event_seq INTEGER NOT NULL DEFAULT 0,
+                pending_actions TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE TABLE IF NOT EXISTS battle_events (
+                battle_id TEXT NOT NULL, seq INTEGER NOT NULL, at TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL,
+                PRIMARY KEY (battle_id, seq)
+            );
+            CREATE TABLE IF NOT EXISTS battle_commands (
+                battle_id TEXT NOT NULL, command_id TEXT NOT NULL, kind TEXT NOT NULL, fingerprint TEXT NOT NULL,
+                status TEXT NOT NULL, result TEXT, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                PRIMARY KEY (battle_id, command_id)
+            );
+            CREATE TABLE IF NOT EXISTS battle_snapshots (
+                snapshot_id TEXT PRIMARY KEY, battle_id TEXT NOT NULL, seq INTEGER NOT NULL,
+                captured_at TEXT NOT NULL, data TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_battle_snapshots ON battle_snapshots(battle_id, seq);
             "
         ).map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, format!("无法初始化数据表: {e}")))?;
         Ok(Self { conn: Arc::new(Mutex::new(conn)) })
@@ -404,6 +424,184 @@ impl Store {
         let running: i64 = conn.query_row("SELECT COUNT(*) FROM jobs WHERE status='running'", [], |r| r.get(0)).map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, e.to_string()))?;
         Ok((queued, running))
     }
+
+    // ---------- battle manual sessions (P2) ----------
+    /// Sessions that were active when the daemon died are never resumed automatically.
+    pub fn recover_battles(&self) -> Result<usize, ErrorBody> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_rfc3339();
+        let err = ErrorBody::new(codes::JOB_INTERRUPTED, "守护进程在战斗会话进行期间退出；会话不会自动恢复")
+            .hint("重新接入前必须先人工确认游戏已暂停，再重新建立暂停事实")
+            .details(json!({"battle_interrupted": true}));
+        let err_text = serde_json::to_string(&err).unwrap_or_default();
+        let ids: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT id FROM battles WHERE active=1")
+                .map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, e.to_string()))?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, e.to_string()))?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
+        let mut n = 0usize;
+        for id in ids {
+            let session: Option<String> = conn.query_row("SELECT session FROM battles WHERE id=?1", params![id], |r| r.get(0))
+                .optional().map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, e.to_string()))?;
+            let mut v: Value = session.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({}));
+            if let Some(o) = v.as_object_mut() {
+                o.insert("state".into(), json!("interrupted"));
+                // The old pause fact is void after a crash: the new session must re-verify pause.
+                o.insert("pause_verified".into(), json!(false));
+                o.insert("active".into(), json!(false));
+                o.insert("error".into(), serde_json::to_value(&err).unwrap_or(Value::Null));
+                o.insert("updated_at".into(), json!(now));
+                o.insert("recovered_after_restart".into(), json!(true));
+            }
+            let changed = conn.execute(
+                "UPDATE battles SET active=0, state='interrupted', pause_verified=0, session=?1, ended_at=?2, updated_at=?2, error=?3 WHERE id=?4 AND active=1",
+                params![v.to_string(), now, err_text, id],
+            ).map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, e.to_string()))?;
+            if changed == 0 { continue; }
+            let seq: i64 = conn.query_row("SELECT COALESCE(MAX(seq),0)+1 FROM battle_events WHERE battle_id=?1", params![id], |r| r.get(0))
+                .map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, e.to_string()))?;
+            conn.execute(
+                "INSERT INTO battle_events (battle_id, seq, at, kind, data) VALUES (?1,?2,?3,'interrupted',?4)",
+                params![id, seq, now, json!({"recovered_after_restart": true, "resumed": false, "error": err}).to_string()],
+            ).map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, e.to_string()))?;
+            let _ = conn.execute("UPDATE battles SET event_seq=?1 WHERE id=?2", params![seq, id]);
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    pub fn battle_save(&self, id: &str, state: &str, pause_verified: bool, active: bool, session: &Value, pending_actions: &Value, error: Option<&ErrorBody>, ended: bool) -> Result<(), ErrorBody> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_rfc3339();
+        conn.execute(
+            "INSERT INTO battles (id, state, pause_verified, active, session, error, created_at, updated_at, ended_at, pending_actions)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?7,?8,?9)
+             ON CONFLICT(id) DO UPDATE SET state=excluded.state, pause_verified=excluded.pause_verified, active=excluded.active,
+               session=excluded.session, error=excluded.error, updated_at=excluded.updated_at,
+               ended_at=CASE WHEN excluded.active=0 THEN excluded.updated_at ELSE battles.ended_at END,
+               pending_actions=excluded.pending_actions",
+            params![id, state, pause_verified as i64, active as i64, session.to_string(),
+                error.map(|e| serde_json::to_string(e).unwrap_or_default()), now,
+                if ended { Some(now.clone()) } else { None }, pending_actions.to_string()],
+        ).map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, format!("无法写入战斗会话: {e}")))?;
+        Ok(())
+    }
+
+    pub fn battle_get(&self, id: &str) -> Result<Option<Value>, ErrorBody> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT session FROM battles WHERE id=?1", params![id], |r| r.get::<_, String>(0)).optional()
+            .map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, e.to_string()))
+            .map(|o| o.and_then(|s| serde_json::from_str::<Value>(&s).ok()))
+    }
+
+    /// Stored + runtime view for one battle: returns session view merged with DB status fields.
+    pub fn battle_row(&self, id: &str) -> Result<Option<Value>, ErrorBody> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT session, state, error, active, pending_actions, updated_at FROM battles WHERE id=?1", params![id], |r| {
+            let s: String = r.get(0)?; let state: String = r.get(1)?; let err: Option<String> = r.get(2)?;
+            let active: i64 = r.get(3)?; let pending: String = r.get(4)?; let updated: String = r.get(5)?;
+            Ok((s, state, err, active, pending, updated))
+        }).optional().map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, e.to_string())).map(|o| o.map(|(s, state, err, active, pending, updated)| {
+            let mut v: Value = serde_json::from_str(&s).unwrap_or_else(|_| json!({}));
+            let pause_verified = v.get("pause_verified").and_then(|x| x.as_bool()).unwrap_or(false);
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("state".into(), json!(state));
+                obj.insert("pause_verified".into(), json!(pause_verified));
+                obj.insert("active".into(), json!(active != 0));
+                obj.insert("updated_at".into(), json!(updated));
+                if let Ok(e) = serde_json::from_str::<ErrorBody>(err.as_deref().unwrap_or("null")) { obj.insert("error".into(), json!(e)); }
+                if let Ok(p) = serde_json::from_str::<Value>(&pending) { obj.insert("queued_actions".into(), p); }
+            }
+            v
+        }))
+    }
+
+    pub fn battle_list(&self, limit: usize) -> Result<Vec<Value>, ErrorBody> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, state, active, created_at, updated_at FROM battles ORDER BY created_at DESC LIMIT ?1")
+            .map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, e.to_string()))?;
+        let rows = stmt.query_map(params![limit.clamp(1, 100) as i64], |r| Ok(json!({
+            "battle_id": r.get::<_, String>(0)?, "state": r.get::<_, String>(1)?, "active": r.get::<_, i64>(2)? != 0,
+            "created_at": r.get::<_, String>(3)?, "updated_at": r.get::<_, String>(4)?
+        }))).map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, e.to_string()))?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn battle_add_event(&self, battle_id: &str, kind: &str, data: &Value) -> Result<u64, ErrorBody> {
+        let conn = self.conn.lock().unwrap();
+        let next: i64 = conn.query_row("SELECT COALESCE(MAX(seq),0)+1 FROM battle_events WHERE battle_id=?1", params![battle_id], |r| r.get(0))
+            .map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, e.to_string()))?;
+        conn.execute("INSERT INTO battle_events (battle_id, seq, at, kind, data) VALUES (?1,?2,?3,?4,?5)",
+            params![battle_id, next, now_rfc3339(), kind, data.to_string()])
+            .map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, e.to_string()))?;
+        conn.execute("UPDATE battles SET event_seq=?1 WHERE id=?2", params![next, battle_id]).ok();
+        Ok(next as u64)
+    }
+
+    pub fn battle_events(&self, battle_id: &str, after_seq: u64) -> Result<Vec<Value>, ErrorBody> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT seq, at, kind, data FROM battle_events WHERE battle_id=?1 AND seq>?2 ORDER BY seq ASC LIMIT 500")
+            .map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, e.to_string()))?;
+        let rows = stmt.query_map(params![battle_id, after_seq as i64], |r| {
+            let data: String = r.get(3)?;
+            Ok(json!({"seq": r.get::<_, i64>(0)?, "at": r.get::<_, String>(1)?, "kind": r.get::<_, String>(2)?, "data": serde_json::from_str::<Value>(&data).unwrap_or(Value::Null)}))
+        }).map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, e.to_string()))?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn battle_command_get(&self, battle_id: &str, command_id: &str) -> Result<Option<Value>, ErrorBody> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT command_id, kind, fingerprint, status, result, error, created_at, updated_at FROM battle_commands WHERE battle_id=?1 AND command_id=?2",
+            params![battle_id, command_id], |r| {
+                let result: Option<String> = r.get(4)?; let error: Option<String> = r.get(5)?;
+                Ok(json!({
+                    "command_id": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?, "fingerprint": r.get::<_, String>(2)?,
+                    "status": r.get::<_, String>(3)?,
+                    "result": result.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+                    "error": error.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+                    "created_at": r.get::<_, String>(6)?, "updated_at": r.get::<_, String>(7)?,
+                }))
+            }).optional().map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, e.to_string()))
+    }
+
+    pub fn battle_command_begin(&self, battle_id: &str, command_id: &str, kind: &str, fingerprint: &str) -> Result<(), ErrorBody> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_rfc3339();
+        conn.execute("INSERT INTO battle_commands (battle_id, command_id, kind, fingerprint, status, result, error, created_at, updated_at) VALUES (?1,?2,?3,?4,'pending',NULL,NULL,?5,?5)",
+            params![battle_id, command_id, kind, fingerprint, now]).map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, format!("无法写入战斗命令: {e}")))?;
+        Ok(())
+    }
+
+    pub fn battle_command_finish(&self, battle_id: &str, command_id: &str, result: Option<&Value>, error: Option<&ErrorBody>) -> Result<(), ErrorBody> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE battle_commands SET status='done', result=?1, error=?2, updated_at=?3 WHERE battle_id=?4 AND command_id=?5",
+            params![result.map(|v| v.to_string()), error.map(|e| serde_json::to_string(e).unwrap_or_default()), now_rfc3339(), battle_id, command_id])
+            .map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn battle_snapshot_insert(&self, battle_id: &str, snapshot_id: &str, seq: u64, captured_at: &str, data: &Value) -> Result<(), ErrorBody> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("INSERT OR REPLACE INTO battle_snapshots (snapshot_id, battle_id, seq, captured_at, data) VALUES (?1,?2,?3,?4,?5)",
+            params![snapshot_id, battle_id, seq as i64, captured_at, data.to_string()]).map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, format!("无法写入战斗快照: {e}")))?;
+        Ok(())
+    }
+
+    pub fn battle_snapshot_get(&self, snapshot_id: &str) -> Result<Option<Value>, ErrorBody> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT data FROM battle_snapshots WHERE snapshot_id=?1", params![snapshot_id], |r| r.get::<_, String>(0)).optional()
+            .map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, e.to_string()))
+            .map(|o| o.and_then(|s| serde_json::from_str::<Value>(&s).ok()))
+    }
+
+    pub fn battle_snapshot_latest(&self, battle_id: &str) -> Result<Option<Value>, ErrorBody> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT data FROM battle_snapshots WHERE battle_id=?1 ORDER BY seq DESC LIMIT 1", params![battle_id], |r| r.get::<_, String>(0)).optional()
+            .map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, e.to_string()))
+            .map(|o| o.and_then(|s| serde_json::from_str::<Value>(&s).ok()))
+    }
 }
 
 use agent_protocol::util::now_millis;
@@ -415,4 +613,39 @@ pub fn artifact_placeholder(job_id: &str, frame_id: &str) -> Evidence {
 
 pub fn digest_params(workflow: &str, params: &Value) -> String {
     sha256_hex(format!("{workflow}\n{}", serde_json::to_string(params).unwrap_or_default()).as_bytes())
+}
+
+#[cfg(test)]
+mod battle_store_tests {
+    use super::*;
+
+    #[test]
+    fn battle_recovery_marks_interrupted_without_resume() {
+        let s = Store::open_in_memory().unwrap();
+        s.battle_save("b1", "paused", true, true, &json!({"battle_id": "b1", "state": "paused", "pause_verified": true}), &json!([]), None, false).unwrap();
+        assert_eq!(s.recover_battles().unwrap(), 1);
+        let row = s.battle_row("b1").unwrap().unwrap();
+        assert_eq!(row["state"], json!("interrupted"));
+        assert_eq!(row["active"], json!(false));
+        assert_eq!(row["pause_verified"], json!(false));
+        assert_eq!(row["error"]["code"].as_str(), Some(codes::JOB_INTERRUPTED));
+        assert_eq!(s.recover_battles().unwrap(), 0);
+        let events = s.battle_events("b1", 0).unwrap();
+        assert!(events.iter().any(|e| e["kind"] == json!("interrupted")));
+    }
+
+    #[test]
+    fn battle_command_roundtrip_and_replay_data() {
+        let s = Store::open_in_memory().unwrap();
+        s.battle_save("b1", "paused", true, true, &json!({"battle_id": "b1"}), &json!([]), None, false).unwrap();
+        s.battle_command_begin("b1", "cmd-1", "advance", "advance:1000").unwrap();
+        let rec = s.battle_command_get("b1", "cmd-1").unwrap().unwrap();
+        assert_eq!(rec["status"], json!("pending"));
+        s.battle_command_finish("b1", "cmd-1", Some(&json!({"advance": {"requested_ms": 1000}})), None).unwrap();
+        let done = s.battle_command_get("b1", "cmd-1").unwrap().unwrap();
+        assert_eq!(done["status"], json!("done"));
+        assert_eq!(done["result"]["advance"]["requested_ms"], json!(1000));
+        // A second insert with the same command_id must fail (idempotency key is the primary key).
+        assert!(s.battle_command_begin("b1", "cmd-1", "advance", "advance:1000").is_err());
+    }
 }

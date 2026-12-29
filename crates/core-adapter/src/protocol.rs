@@ -119,3 +119,46 @@ pub struct CoreEvent {
     pub at: String,
     pub data: Value,
 }
+
+/// Low-level tap inside the battle viewport (1280x720 frame coordinates).
+/// This is an internal BattleIo primitive and is never exposed to AI clients.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClickRequest {
+    pub x: i32,
+    pub y: i32,
+    /// auto (AsstAsyncClick then ADB fallback), asst_async_click, or adb
+    #[serde(default)]
+    pub method: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClickResult {
+    pub x: i32,
+    pub y: i32,
+    pub method: String,
+    pub task_id: Option<i32>,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwipeRequest {
+    pub x1: i32,
+    pub y1: i32,
+    pub x2: i32,
+    pub y2: i32,
+    #[serde(default = "default_swipe_ms")]
+    pub duration_ms: u64,
+}
+
+fn default_swipe_ms() -> u64 { 200 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwipeResult {
+    pub x1: i32,
+    pub y1: i32,
+    pub x2: i32,
+    pub y2: i32,
+    pub duration_ms: u64,
+    pub method: String,
+    pub latency_ms: u64,
+}

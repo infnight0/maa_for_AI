@@ -47,6 +47,21 @@ pub struct JobOutcome {
     pub artifacts: Vec<ArtifactRef>,
 }
 
+/// Owner of the single device lease. Ordinary job workers and the battle manager are mutually
+/// exclusive: whoever holds the lease is the only writer allowed to touch the device.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct LeaseOwner {
+    /// "job" or "battle"
+    pub kind: String,
+    pub id: String,
+    pub acquired_at: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LeaseState {
+    pub owner: Option<LeaseOwner>,
+}
+
 impl JobOutcome {
     pub fn failed(error: ErrorBody) -> Self {
         Self { status: JobStatus::Failed, outcome: json!({}), result: Value::Null, error: Some(error), artifacts: Vec::new() }
@@ -60,11 +75,14 @@ pub struct Daemon {
     pub store: Store,
     pub knowledge: Arc<Knowledge>,
     pub ocr_script: PathBuf,
+    pub ocr_server_script: PathBuf,
     pub core_host_exe: Option<PathBuf>,
     pub core: Mutex<Option<Arc<CoreHandle>>>,
     pub core_info: Mutex<CoreInfo>,
     pub generation: AtomicU64,
-    pub lease: Mutex<Option<String>>,
+    pub lease: Mutex<LeaseState>,
+    /// Channel to the single-threaded BattleManager actor. Set once in run().
+    pub battle_tx: std::sync::OnceLock<std::sync::mpsc::Sender<crate::battle::BattleRequest>>,
     pub started_at: String,
     pub shutdown: AtomicBool,
     pub wake: Condvar,
@@ -87,11 +105,13 @@ impl Daemon {
             store,
             knowledge,
             ocr_script,
+            ocr_server_script: home.join("config").join("ocr_server.ps1"),
             core_host_exe,
             core: Mutex::new(None),
             core_info: Mutex::new(CoreInfo::default()),
             generation: AtomicU64::new(0),
-            lease: Mutex::new(None),
+            lease: Mutex::new(LeaseState::default()),
+            battle_tx: std::sync::OnceLock::new(),
             started_at: now_rfc3339(),
             shutdown: AtomicBool::new(false),
             wake: Condvar::new(),
@@ -104,6 +124,36 @@ impl Daemon {
     pub fn notify_worker(&self) {
         if let Ok(mut g) = self.wake_lock.lock() { *g = g.wrapping_add(1); }
         self.wake.notify_all();
+    }
+
+    // ---------- DeviceLease (real cross-thread mutex) ----------
+    pub fn lease_owner(&self) -> Option<LeaseOwner> { self.lease.lock().unwrap().owner.clone() }
+
+    /// Acquire the device for a battle session. Refuses to preempt a running job or another
+    /// battle session.
+    pub fn acquire_battle_lease(&self, battle_id: &str) -> Result<(), ErrorBody> {
+        let mut lease = self.lease.lock().unwrap();
+        if let Some(owner) = &lease.owner {
+            return Err(match owner.kind.as_str() {
+                "battle" => ErrorBody::new(codes::BATTLE_SESSION_ACTIVE, format!("战斗会话 {} 正在进行中", owner.id))
+                    .hint("先结束现有战斗会话再启动新的会话")
+                    .details(json!({ "lease": owner })),
+                _ => ErrorBody::new(codes::JOB_BUSY, format!("普通任务 {} 正在使用设备，不能启动战斗会话", owner.id))
+                    .retryable(true)
+                    .hint("等待该任务结束后重试")
+                    .details(json!({ "lease": owner })),
+            });
+        }
+        lease.owner = Some(LeaseOwner { kind: "battle".into(), id: battle_id.to_string(), acquired_at: now_rfc3339() });
+        Ok(())
+    }
+
+    /// Release the lease only if it is still owned by (kind, id); never releases someone else's.
+    pub fn release_lease(&self, kind: &str, id: &str) -> bool {
+        let mut lease = self.lease.lock().unwrap();
+        let matches = lease.owner.as_ref().map(|o| o.kind == kind && o.id == id).unwrap_or(false);
+        if matches { lease.owner = None; }
+        matches
     }
 
     pub fn resource_roots(&self) -> Vec<String> {
@@ -406,12 +456,27 @@ impl Daemon {
                     if report.get("removed").and_then(|v| v.as_u64()).unwrap_or(0) > 0 { eprintln!("[agentd] artifact cleanup: {report}"); }
                 }
             }
-            let next = self.store.next_queued();
-            match next {
-                Ok(Some((id, workflow, params))) => {
+            // Claim a queued job while holding the lease mutex, so a battle session cannot slip
+            // in between "queue has a job" and "worker owns the device".
+            let claimed = {
+                let mut lease = self.lease.lock().unwrap();
+                if lease.owner.is_some() {
+                    None
+                } else {
+                    match self.store.next_queued() {
+                        Ok(Some((id, workflow, params))) => {
+                            lease.owner = Some(LeaseOwner { kind: "job".into(), id: id.clone(), acquired_at: now_rfc3339() });
+                            Some(Ok((id, workflow, params)))
+                        }
+                        Ok(None) => None,
+                        Err(e) => Some(Err(e)),
+                    }
+                }
+            };
+            match claimed {
+                Some(Ok((id, workflow, params))) => {
                     let started = self.store.mark_running(&id);
-                    if let Err(e) = started { eprintln!("[agentd] mark running failed: {}", e.message); continue; }
-                    *self.lease.lock().unwrap() = Some(id.clone());
+                    if let Err(e) = started { eprintln!("[agentd] mark running failed: {}", e.message); self.release_lease("job", &id); continue; }
                     let _ = self.store.append_event(&id, "job_started", &json!({"workflow": workflow}));
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.dispatch(&id, &workflow, &params)));
                     let outcome = match outcome {
@@ -420,13 +485,14 @@ impl Daemon {
                     };
                     let _ = self.store.append_event(&id, "job_finished", &json!({"status": outcome.status.as_str(), "error": outcome.error}));
                     let _ = self.store.finish_job(&id, outcome.status, &outcome.outcome, &outcome.result, outcome.error.as_ref(), &outcome.artifacts);
-                    *self.lease.lock().unwrap() = None;
+                    self.release_lease("job", &id);
+                    self.notify_worker();
                 }
-                Ok(None) => {
+                Some(Err(e)) => { eprintln!("[agentd] queue poll error: {}", e.message); std::thread::sleep(Duration::from_millis(300)); }
+                None => {
                     let guard = self.wake_lock.lock().unwrap();
                     let _ = self.wake.wait_timeout(guard, Duration::from_millis(120));
                 }
-                Err(e) => { eprintln!("[agentd] queue poll error: {}", e.message); std::thread::sleep(Duration::from_millis(300)); }
             }
         }
     }

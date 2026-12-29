@@ -36,6 +36,20 @@ pub mod codes {
     pub const TASK_INCOMPLETE: &str = "TASK_INCOMPLETE";
     pub const NOT_CANCELLABLE: &str = "NOT_CANCELLABLE";
     pub const CORE_CRASHED: &str = "CORE_CRASHED";
+    // Battle manual-control codes (P2 plan section 3.2).
+    pub const BATTLE_SESSION_ACTIVE: &str = "BATTLE_SESSION_ACTIVE";
+    pub const BATTLE_NOT_PAUSED: &str = "BATTLE_NOT_PAUSED";
+    pub const PAUSE_UNAVAILABLE: &str = "PAUSE_UNAVAILABLE";
+    pub const PAUSE_UNCONFIRMED: &str = "PAUSE_UNCONFIRMED";
+    pub const ADVANCE_REQUIRED: &str = "ADVANCE_REQUIRED";
+    pub const ADVANCE_TOO_LONG: &str = "ADVANCE_TOO_LONG";
+    pub const CONTROL_BUSY: &str = "CONTROL_BUSY";
+    pub const OBSERVATION_LOST: &str = "OBSERVATION_LOST";
+    pub const ACTION_NOT_VERIFIED: &str = "ACTION_NOT_VERIFIED";
+    pub const TRIGGER_TIMEOUT: &str = "TRIGGER_TIMEOUT";
+    pub const BATTLE_ALREADY_ENDED: &str = "BATTLE_ALREADY_ENDED";
+    pub const PRECONDITION_FAILED: &str = "PRECONDITION_FAILED";
+    pub const OBSERVATION_UNKNOWN: &str = "OBSERVATION_UNKNOWN";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

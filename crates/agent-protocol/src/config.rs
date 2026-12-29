@@ -35,6 +35,9 @@ pub struct DaemonConfig {
     /// None = no check (default). Example: "594216210" for the 133 test account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_account_uid: Option<String>,
+    /// Manual battle control settings (P2). Disabled by default via policy.allow_battle_manual.
+    #[serde(default)]
+    pub battle: BattleConfig,
 }
 
 fn default_host() -> String { "127.0.0.1".into() }
@@ -60,6 +63,7 @@ impl Default for DaemonConfig {
             account_name: None,
             start_game_enabled: true,
             expected_account_uid: None,
+            battle: BattleConfig::default(),
         }
     }
 }
@@ -165,10 +169,17 @@ pub struct PolicyConfig {
     pub allow_copilot: bool,
     #[serde(default = "default_max_runs")]
     pub max_fight_runs: i32,
+    /// P2 manual battle control is off unless explicitly enabled.
+    #[serde(default)]
+    pub allow_battle_manual: bool,
+    /// Upper bound for one explicit advance window (milliseconds).
+    #[serde(default = "default_max_advance_ms")]
+    pub max_advance_ms: u64,
 }
 
 fn default_recruit_times() -> i32 { 4 }
 fn default_max_runs() -> i32 { 100 }
+fn default_max_advance_ms() -> u64 { 3000 }
 
 impl Default for PolicyConfig {
     fn default() -> Self {
@@ -182,9 +193,85 @@ impl Default for PolicyConfig {
             allow_daily: true,
             allow_copilot: true,
             max_fight_runs: default_max_runs(),
+            allow_battle_manual: false,
+            max_advance_ms: default_max_advance_ms(),
         }
     }
 }
+
+/// Battle manual-control settings. Thresholds/timeouts are configurable because they must be
+/// adjusted from real-device measurements (see docs/p2-manual-battle-plan.md M0/M1).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BattleConfig {
+    /// Minimum vision confidence for a frame to count as a verified pause.
+    #[serde(default = "default_battle_min_conf")]
+    pub min_pause_confidence: f64,
+    /// How long to wait for the pause UI to be confirmed after requesting a pause.
+    #[serde(default = "default_battle_pause_timeout_ms")]
+    pub pause_timeout_ms: u64,
+    /// Extra window after the advance budget to confirm the automatic pause.
+    #[serde(default = "default_battle_confirm_window_ms")]
+    pub pause_confirm_window_ms: u64,
+    /// Low-level input method: auto (AsstAsyncClick then ADB), asst_async_click, or adb.
+    #[serde(default = "default_battle_input_method")]
+    pub input_method: String,
+    /// Deadline for each deploy sub-step to be verified (milliseconds).
+    #[serde(default = "default_battle_action_timeout_ms")]
+    pub action_timeout_ms: u64,
+    /// Poll interval while waiting for frames (milliseconds).
+    #[serde(default = "default_battle_poll_ms")]
+    pub poll_ms: u64,
+    /// Fixed-stage deploy calibration for the first M3 vertical slice. None = deploy unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deploy_profile: Option<DeployProfile>,
+}
+
+fn default_battle_min_conf() -> f64 { 0.8 }
+fn default_battle_pause_timeout_ms() -> u64 { 4000 }
+fn default_battle_confirm_window_ms() -> u64 { 4000 }
+fn default_battle_input_method() -> String { "auto".into() }
+fn default_battle_action_timeout_ms() -> u64 { 5000 }
+fn default_battle_poll_ms() -> u64 { 150 }
+
+impl Default for BattleConfig {
+    fn default() -> Self {
+        Self {
+            min_pause_confidence: default_battle_min_conf(),
+            pause_timeout_ms: default_battle_pause_timeout_ms(),
+            pause_confirm_window_ms: default_battle_confirm_window_ms(),
+            input_method: default_battle_input_method(),
+            action_timeout_ms: default_battle_action_timeout_ms(),
+            poll_ms: default_battle_poll_ms(),
+            deploy_profile: None,
+        }
+    }
+}
+
+/// Fixed calibration of ONE deploy action (M3): a named operator card, one map tile and one
+/// direction on a fixed stage. AI sends only the semantic action; pixel coordinates stay here.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeployProfile {
+    pub stage: String,
+    pub operator: String,
+    pub tile: [i64; 2],
+    pub direction: String,
+    /// Operator card center (frame pixels).
+    pub card_px: [i32; 2],
+    /// Target map tile center (frame pixels).
+    pub tile_px: [i32; 2],
+    /// Direction control endpoint (frame pixels) for the swipe from tile_px.
+    pub direction_px: [i32; 2],
+    /// Confirm button (frame pixels); tapped after choosing the direction when tap_confirm is true.
+    #[serde(default)]
+    pub confirm_px: [i32; 2],
+    #[serde(default = "default_true_bool")]
+    pub tap_confirm: bool,
+    /// Minimum DP required before the action is attempted.
+    #[serde(default)]
+    pub min_dp: Option<i64>,
+}
+
+fn default_true_bool() -> bool { true }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OcrConfig {
@@ -297,4 +384,3 @@ impl LockFile {
         serde_json::from_str(&data).ok()
     }
 }
-

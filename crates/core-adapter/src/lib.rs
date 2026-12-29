@@ -26,6 +26,8 @@ pub trait CoreExecutor: Send + Sync {
     fn submit_tasks(&self, req: &SubmitTasksRequest) -> Result<SubmitTasksResult, ErrorBody>;
     fn control(&self, req: &ControlRequest) -> Result<Value, ErrorBody>;
     fn capture(&self, req: &CaptureRequest) -> Result<CaptureResult, ErrorBody>;
+    fn click(&self, req: &ClickRequest) -> Result<ClickResult, ErrorBody>;
+    fn swipe(&self, req: &SwipeRequest) -> Result<SwipeResult, ErrorBody>;
     fn close_session(&self) -> Result<Value, ErrorBody>;
     fn shutdown(&self) -> Result<(), ErrorBody>;
     fn next_event(&self, timeout: Duration) -> Option<CoreEvent>;
@@ -209,6 +211,14 @@ impl CoreExecutor for ProcessCoreExecutor {
     fn capture(&self, req: &CaptureRequest) -> Result<CaptureResult, ErrorBody> {
         let v = self.request("capture", serde_json::to_value(req).unwrap_or_default(), Duration::from_secs(30))?;
         serde_json::from_value(v).map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, format!("capture 响应无效: {e}")))
+    }
+    fn click(&self, req: &ClickRequest) -> Result<ClickResult, ErrorBody> {
+        let v = self.request("click", serde_json::to_value(req).unwrap_or_default(), Duration::from_secs(10))?;
+        serde_json::from_value(v).map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, format!("click 响应无效: {e}")))
+    }
+    fn swipe(&self, req: &SwipeRequest) -> Result<SwipeResult, ErrorBody> {
+        let v = self.request("swipe", serde_json::to_value(req).unwrap_or_default(), Duration::from_secs(15))?;
+        serde_json::from_value(v).map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, format!("swipe 响应无效: {e}")))
     }
     fn close_session(&self) -> Result<Value, ErrorBody> {
         self.request("close_session", json!({}), Duration::from_secs(30))

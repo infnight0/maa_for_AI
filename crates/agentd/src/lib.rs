@@ -1,3 +1,4 @@
+pub mod battle;
 pub mod device;
 pub mod engine;
 pub mod http;
@@ -40,10 +41,13 @@ pub fn prepare(home: &Path) -> Result<Started, ErrorBody> {
     let store = Store::open(&home.join("state").join("maa.db"))?;
     let recovered = store.recover_after_restart()?;
     if recovered > 0 { eprintln!("[agentd] recovered {recovered} unfinished job(s) from a previous run (no automatic resume)"); }
+    let recovered_battles = store.recover_battles()?;
+    if recovered_battles > 0 { eprintln!("[agentd] marked {recovered_battles} interrupted battle session(s) as interrupted (never auto-resumed)"); }
     if let Ok(cleaned) = store.cleanup_artifacts(cfg.artifact_retention_days) {
         if cleaned.get("removed").and_then(|v| v.as_u64()).unwrap_or(0) > 0 { eprintln!("[agentd] artifact retention cleanup: {cleaned}"); }
     }
     let ocr_script = reader::ensure_ocr_script(home, &cfg.ocr.script);
+    let _ = reader::ensure_ocr_server(home);
     let core_host_exe = resolve_core_host_exe();
     let daemon = Daemon::new(home, cfg.clone(), store, knowledge, lock, ocr_script, core_host_exe);
     let addr = format!("{}:{}", cfg.host, cfg.port);
@@ -66,6 +70,7 @@ pub fn run(home: &Path) -> Result<(), ErrorBody> {
     let worker = daemon.clone();
     std::thread::Builder::new().name("maa-worker".into()).spawn(move || worker.run_worker())
         .map_err(|e| ErrorBody::new(codes::INTERNAL_ERROR, format!("无法启动 worker: {e}")))?;
+    crate::battle::start_actor(daemon.clone());
     http::serve(daemon.clone(), started.listener, started.auth);
     daemon.shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
     daemon.reset_core(None, false);

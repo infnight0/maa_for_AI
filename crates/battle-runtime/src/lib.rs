@@ -158,26 +158,59 @@ pub fn capabilities() -> Value {
         "raw_screen_click": false,
         "arbitrary_code": false,
         "url_fetch": false,
-        "device_wired": false,
-        "note": "P2 实验：仅完成离线计划校验与暂停/推进状态机；未接入真实战斗识别与输入"
+        "device_wired": true,
+        "note": "P2 手动模式 M0-M3：离线计划校验与状态机由 agentd BattleManager 接入真实截图/OCR/低层输入；规则自动模式(M4)未实现"
     })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BattleState {
-    /// Continuous plan execution is running (only allowed after explicit auto mode).
-    AutoRunning,
-    /// A pause was requested; no further input until verified.
-    Pausing,
-    /// Pause confirmed visible; interactive control allowed only via explicit advance.
+    /// Lease acquired; waiting for the first frame or for a requested pause to be confirmed.
+    Attaching,
+    /// Pause confirmed visible on screen; interactive control allowed only via explicit advance.
     Paused,
-    /// Pause could not be confirmed: stop all input and alert.
-    PauseUnconfirmed,
     /// An explicit advance window is running; ends with automatic Pausing.
     Advancing,
-    /// Failure captured; awaiting human/agent decision. Never auto-resumes or retries.
+    /// A pause was requested; no further input until verified.
+    Pausing,
+    /// Pause could not be confirmed: stop all input and alert.
+    PauseUnconfirmed,
+    /// Failure captured; awaiting human/agent decision. Never auto-resumes or retries by itself.
     NeedsAttention,
+    /// Session ended; lease released; no further control commands accepted.
+    Ended,
+    /// Continuous plan execution is running (only allowed after explicit auto mode; reserved for M4).
+    AutoRunning,
+}
+
+/// Observed battle mode from one frame. Only Paused with enough confidence and a frame id
+/// may be turned into a verified Paused session state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseObservation {
+    Paused,
+    Running,
+    Result,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PauseFact {
+    pub observation: PauseObservation,
+    pub confidence: f64,
+    pub frame_id: Option<String>,
+    pub calibration: String,
+}
+
+impl PauseFact {
+    /// External verified fact required to construct a session already in Paused.
+    pub fn is_verified_paused(&self, min_confidence: f64) -> bool {
+        self.observation == PauseObservation::Paused
+            && self.confidence.is_finite()
+            && self.confidence >= min_confidence
+            && self.frame_id.as_deref().map(|f| !f.trim().is_empty()).unwrap_or(false)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,18 +219,26 @@ pub enum Trigger {
     AutoStart,
     /// Interactive takeover (read-write): must pause before returning control.
     TakeControl,
+    /// Sent by the host right before/as it presses pause.
+    PauseRequested,
     ModifyPlan,
+    /// A semantic action submitted while paused. It is QUEUED only; executing it requires an
+    /// explicit advance budget.
     ManualAction,
     RuleFailed,
+    /// A frame confirmed the pause UI. Must come from the vision layer, never from "we sent pause".
     PauseVerified,
+    /// Pause request timed out or the pause UI could not be confirmed.
     PauseFailed,
-    /// Explicit advance budget in observed game milliseconds.
+    /// Explicit advance budget in observed game milliseconds (or wall-clock fallback).
     Advance { budget_ms: u64 },
     BudgetExhausted,
     Overshoot,
     /// Explicitly resume continuous auto execution (never implied by advance).
     ResumeAuto,
     Acknowledge { resume_auto: bool },
+    /// Explicit end of the session: stop requesting input and release the lease.
+    End,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,11 +257,14 @@ pub enum BattleError {
     InputBlockedUntilPauseVerified,
     MissingBudget,
     AdvanceRequired,
+    AlreadyEnded,
+    PauseNotVerified,
+    NotAdvancing,
 }
 
 /// Deterministic session state machine. Timing and screen facts are supplied by the caller;
-/// this type never touches a device. `Advance` only records the budget; the host must run
-/// the advance window and then apply `BudgetExhausted` (or `Overshoot`).
+/// this type never touches a device. Advance only records the budget; the host must run
+/// the advance window and then apply BudgetExhausted (or Overshoot).
 #[derive(Debug, Clone)]
 pub struct ControlSession {
     state: BattleState,
@@ -231,12 +275,50 @@ pub struct ControlSession {
     pub needs_attention: bool,
     pub advance_budget_ms: Option<u64>,
     pub auto_allowed: bool,
+    /// Number of semantic actions accepted into the next advance window.
+    pub queued_actions: u64,
+    /// Number of queued actions that were scheduled into the current/last advance window.
+    pub actions_in_advance: u64,
 }
 
 impl ControlSession {
-    pub fn new(auto_allowed: bool) -> Self {
-        Self { state: BattleState::Paused, plan_version: 1, pause_verified: true, last_advance: None, failure_reason: None, needs_attention: false, advance_budget_ms: None, auto_allowed }
+    /// A real session always starts in Attaching; pause must be verified from a frame.
+    /// auto_allowed is reserved for the M4 policy milestone and stays false in manual mode.
+    pub fn attaching(auto_allowed: bool) -> Self {
+        Self {
+            state: BattleState::Attaching,
+            plan_version: 1,
+            pause_verified: false,
+            last_advance: None,
+            failure_reason: None,
+            needs_attention: false,
+            advance_budget_ms: None,
+            auto_allowed,
+            queued_actions: 0,
+            actions_in_advance: 0,
+        }
     }
+
+    /// Construct a session already in Paused ONLY from an externally verified pause fact
+    /// (frame id + confidence threshold). Running/unknown/low-confidence facts are rejected.
+    pub fn from_verified_pause(fact: &PauseFact, min_confidence: f64, auto_allowed: bool) -> Result<Self, BattleError> {
+        if !fact.is_verified_paused(min_confidence) {
+            return Err(BattleError::PauseNotVerified);
+        }
+        Ok(Self {
+            state: BattleState::Paused,
+            plan_version: 1,
+            pause_verified: true,
+            last_advance: None,
+            failure_reason: None,
+            needs_attention: false,
+            advance_budget_ms: None,
+            auto_allowed,
+            queued_actions: 0,
+            actions_in_advance: 0,
+        })
+    }
+
     pub fn state(&self) -> BattleState { self.state }
     pub fn pause_verified(&self) -> bool { self.pause_verified }
     pub fn plan_version(&self) -> u32 { self.plan_version }
@@ -245,49 +327,102 @@ impl ControlSession {
     /// explicitly advancing; a pause that is not confirmed never allows input.
     pub fn apply(&mut self, trigger: Trigger) -> Result<BattleState, BattleError> {
         let from = self.state;
+        if from == BattleState::Ended {
+            return Err(BattleError::AlreadyEnded);
+        }
+        if matches!(trigger, Trigger::End) {
+            self.state = BattleState::Ended;
+            self.pause_verified = false;
+            self.advance_budget_ms = None;
+            return Ok(self.state);
+        }
         let next = match (&from, &trigger) {
-            (BattleState::Paused, Trigger::AutoStart) if self.auto_allowed => { self.pause_verified = false; BattleState::AutoRunning }
+            // ---- attaching: pause must be verified or requested, never assumed ----
+            (BattleState::Attaching, Trigger::PauseVerified) => { self.pause_verified = true; BattleState::Paused }
+            (BattleState::Attaching, Trigger::PauseRequested | Trigger::TakeControl | Trigger::ManualAction | Trigger::ModifyPlan) => { self.pause_verified = false; BattleState::Pausing }
+            (BattleState::Attaching, Trigger::PauseFailed) => { self.pause_verified = false; BattleState::PauseUnconfirmed }
+            (BattleState::Attaching, Trigger::AutoStart) => { self.pause_verified = false; BattleState::Attaching }
+
+            // ---- paused: commands need confirmed pause; advance consumes an explicit budget ----
             (BattleState::Paused, Trigger::Advance { budget_ms }) => {
                 if *budget_ms == 0 { return Err(BattleError::MissingBudget); }
                 if !self.pause_verified { return Err(BattleError::InputBlockedUntilPauseVerified); }
                 self.advance_budget_ms = Some(*budget_ms);
+                self.actions_in_advance = self.queued_actions;
                 self.last_advance = Some(AdvanceReport { requested_ms: *budget_ms, observed_game_ms: None, wall_ms: 0, overshoot_ms: None, time_precision: "pending".into(), pause_verified: false });
                 self.pause_verified = false;
                 BattleState::Advancing
             }
-            (BattleState::Paused, Trigger::ModifyPlan) => { self.plan_version += 1; BattleState::Paused }
-            (BattleState::Paused, Trigger::ManualAction) => { self.pause_verified = false; BattleState::Advancing }
-            (BattleState::AutoRunning, Trigger::TakeControl | Trigger::ModifyPlan | Trigger::ManualAction | Trigger::RuleFailed) => { self.pause_verified = false; BattleState::Pausing }
-            (BattleState::Advancing, Trigger::BudgetExhausted | Trigger::Overshoot | Trigger::RuleFailed) => { self.pause_verified = false; BattleState::Pausing }
-            (BattleState::Advancing, Trigger::TakeControl | Trigger::ManualAction) => { self.pause_verified = false; BattleState::Pausing }
+            (BattleState::Paused, Trigger::ModifyPlan) => {
+                if !self.pause_verified { return Err(BattleError::InputBlockedUntilPauseVerified); }
+                self.plan_version += 1;
+                BattleState::Paused
+            }
+            // M0 fix: manual actions are queued only. They never start progress by themselves.
+            (BattleState::Paused, Trigger::ManualAction) => {
+                if !self.pause_verified { return Err(BattleError::InputBlockedUntilPauseVerified); }
+                self.queued_actions += 1;
+                BattleState::Paused
+            }
+            (BattleState::Paused, Trigger::PauseRequested | Trigger::TakeControl) => { self.pause_verified = false; BattleState::Pausing }
+            (BattleState::Paused, Trigger::AutoStart) if self.auto_allowed => { self.pause_verified = false; BattleState::AutoRunning }
+            (BattleState::Paused, Trigger::RuleFailed) => { self.failure_reason = Some("rule_failed".into()); self.needs_attention = true; BattleState::NeedsAttention }
+
+            // ---- advancing: only stop triggers; no concurrent advance / actions ----
+            (BattleState::Advancing, Trigger::BudgetExhausted | Trigger::Overshoot) => { self.pause_verified = false; BattleState::Pausing }
+            (BattleState::Advancing, Trigger::RuleFailed) => { self.pause_verified = false; self.failure_reason = Some("rule_failed".into()); BattleState::Pausing }
+            (BattleState::Advancing, Trigger::TakeControl | Trigger::ManualAction | Trigger::PauseRequested) => { self.pause_verified = false; BattleState::Pausing }
+
+            // ---- pausing: only a verified frame (or failure) advances the state ----
             (BattleState::Pausing, Trigger::PauseVerified) => {
                 self.pause_verified = true;
                 if self.failure_reason.is_some() { self.needs_attention = true; BattleState::NeedsAttention } else { BattleState::Paused }
             }
             (BattleState::Pausing, Trigger::PauseFailed) => { self.pause_verified = false; BattleState::PauseUnconfirmed }
-            (BattleState::Pausing, Trigger::RuleFailed) => { self.failure_reason = Some("rule_failed".into()); BattleState::Pausing }
-            (BattleState::PauseUnconfirmed, Trigger::Acknowledge { resume_auto }) => {
-                if !*resume_auto { self.pause_verified = false; BattleState::NeedsAttention } else { BattleState::PauseUnconfirmed }
+            (BattleState::Pausing, Trigger::RuleFailed) => { self.failure_reason = Some("rule_failed".into()); self.pause_verified = false; BattleState::Pausing }
+            (BattleState::Pausing, Trigger::PauseRequested | Trigger::TakeControl | Trigger::ManualAction) => { BattleState::Pausing }
+
+            // ---- pause unconfirmed: no input until a frame verifies pause or a human acknowledges ----
+            (BattleState::PauseUnconfirmed, Trigger::PauseVerified) => {
+                self.pause_verified = true;
+                if self.failure_reason.is_some() { self.needs_attention = true; BattleState::NeedsAttention } else { BattleState::Paused }
             }
-            (BattleState::NeedsAttention, Trigger::Acknowledge { resume_auto: false }) => BattleState::NeedsAttention,
+            (BattleState::PauseUnconfirmed, Trigger::TakeControl) => { BattleState::Pausing }
+            (BattleState::PauseUnconfirmed, Trigger::Acknowledge { resume_auto }) => {
+                if *resume_auto { return Err(BattleError::InvalidTransition { from, trigger: format!("{trigger:?}") }); }
+                self.pause_verified = false;
+                BattleState::NeedsAttention
+            }
+            (BattleState::PauseUnconfirmed, Trigger::RuleFailed) => { self.failure_reason = Some("rule_failed".into()); BattleState::PauseUnconfirmed }
+
+            // ---- needs attention: explicit acknowledge (requires verified pause) or end only ----
+            (BattleState::NeedsAttention, Trigger::PauseVerified) => { self.pause_verified = true; BattleState::NeedsAttention }
+            (BattleState::NeedsAttention, Trigger::Acknowledge { resume_auto: false }) => {
+                if self.pause_verified {
+                    self.failure_reason = None; self.needs_attention = false; BattleState::Paused
+                } else { BattleState::NeedsAttention }
+            }
             (BattleState::NeedsAttention, Trigger::Acknowledge { resume_auto }) if *resume_auto && self.auto_allowed => {
                 self.failure_reason = None; self.needs_attention = false; self.pause_verified = false; BattleState::AutoRunning
             }
-            (_, Trigger::RuleFailed) => { self.failure_reason = Some("rule_failed".into()); BattleState::NeedsAttention }
+            (BattleState::NeedsAttention, Trigger::TakeControl | Trigger::PauseRequested | Trigger::ManualAction) => { BattleState::NeedsAttention }
+            (BattleState::NeedsAttention, Trigger::PauseFailed) => { self.pause_verified = false; BattleState::PauseUnconfirmed }
+
+            // ---- legacy continuous mode (reserved for M4) ----
+            (BattleState::AutoRunning, Trigger::TakeControl | Trigger::ModifyPlan | Trigger::ManualAction | Trigger::RuleFailed) => { self.pause_verified = false; BattleState::Pausing }
+            (BattleState::AutoRunning, Trigger::PauseRequested) => { BattleState::Pausing }
+            (BattleState::AutoRunning, Trigger::PauseVerified) => { self.pause_verified = true; BattleState::Paused }
+
+            (_, Trigger::RuleFailed) => { self.failure_reason = Some("rule_failed".into()); self.pause_verified = false; BattleState::NeedsAttention }
             _ => return Err(BattleError::InvalidTransition { from, trigger: format!("{trigger:?}") }),
         };
-        if matches!(trigger, Trigger::RuleFailed) && self.failure_reason.is_none() { self.failure_reason = Some("rule_failed".into()); }
-        // Any rule failure in an active mode first pauses; failure is only reported once pause is verified or impossible.
-        if matches!(trigger, Trigger::RuleFailed) {
-            if matches!(from, BattleState::Paused) { self.needs_attention = true; self.state = BattleState::NeedsAttention; return Ok(self.state); }
-        }
         self.state = next;
         Ok(self.state)
     }
 
     /// Record the result of an advance window. Only valid while Advancing.
     pub fn finish_advance(&mut self, observed_game_ms: Option<u64>, wall_ms: u64) -> Result<AdvanceReport, BattleError> {
-        if self.state != BattleState::Advancing { return Err(BattleError::InvalidTransition { from: self.state, trigger: "finish_advance".into() }); }
+        if self.state != BattleState::Advancing { return Err(BattleError::NotAdvancing); }
         let requested = self.advance_budget_ms.unwrap_or(0);
         let overshoot = observed_game_ms.map(|o| o as i64 - requested as i64);
         let report = AdvanceReport {
@@ -304,11 +439,100 @@ impl ControlSession {
 
     /// Called when the pause after an advance was actually verified on screen.
     pub fn confirm_pause(&mut self) -> Result<BattleState, BattleError> {
-        if !matches!(self.state, BattleState::Pausing | BattleState::Advancing) { return Err(BattleError::InvalidTransition { from: self.state, trigger: "confirm_pause".into() }); }
+        if !matches!(self.state, BattleState::Pausing | BattleState::PauseUnconfirmed) {
+            return Err(BattleError::InvalidTransition { from: self.state, trigger: "confirm_pause".into() });
+        }
         self.pause_verified = true;
         if let Some(r) = self.last_advance.as_mut() { r.pause_verified = true; }
         self.state = if self.failure_reason.is_some() { self.needs_attention = true; BattleState::NeedsAttention } else { BattleState::Paused };
         Ok(self.state)
+    }
+}
+
+/// Idempotent command ledger (pure logic). Every mutating command carries a command_id; a
+/// repeated id returns the original outcome and never executes again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum CommandStatus { Pending, Done }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandRecord {
+    pub command_id: String,
+    pub seq: u64,
+    pub kind: String,
+    pub fingerprint: String,
+    pub status: CommandStatus,
+    pub result: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CommandDecision {
+    /// New command, accepted for execution with this sequence number.
+    Execute(CommandRecord),
+    /// Same id + kind + fingerprint is still executing; caller should wait, never re-run.
+    InFlight(CommandRecord),
+    /// Same id already finished; return the stored result again.
+    Replay(CommandRecord),
+    /// Same id with different kind/fingerprint.
+    Conflict(CommandRecord),
+    /// Another command is currently executing; only one mutating command at a time.
+    Busy(CommandRecord),
+    /// Ledger is full; caller should prune completed entries before issuing more commands.
+    Full,
+}
+
+#[derive(Debug, Clone)]
+pub struct CommandGate {
+    next_seq: u64,
+    max_entries: usize,
+    entries: Vec<CommandRecord>,
+}
+
+impl CommandGate {
+    pub fn new(max_entries: usize) -> Self { Self { next_seq: 1, max_entries: max_entries.max(1), entries: Vec::new() } }
+    fn in_flight(&self) -> Option<&CommandRecord> { self.entries.iter().find(|e| e.status == CommandStatus::Pending) }
+    pub fn get(&self, command_id: &str) -> Option<&CommandRecord> { self.entries.iter().find(|e| e.command_id == command_id) }
+    pub fn len(&self) -> usize { self.entries.len() }
+    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+
+    pub fn begin(&mut self, command_id: &str, kind: &str, fingerprint: &str) -> CommandDecision {
+        if command_id.trim().is_empty() { return CommandDecision::Full; }
+        if let Some(existing) = self.entries.iter().find(|e| e.command_id == command_id).cloned() {
+            if existing.kind != kind || existing.fingerprint != fingerprint {
+                return CommandDecision::Conflict(existing);
+            }
+            return if existing.status == CommandStatus::Pending { CommandDecision::InFlight(existing) } else { CommandDecision::Replay(existing) };
+        }
+        if let Some(busy) = self.in_flight().cloned() { return CommandDecision::Busy(busy); }
+        if self.entries.len() >= self.max_entries { return CommandDecision::Full; }
+        let rec = CommandRecord {
+            command_id: command_id.to_string(),
+            seq: self.next_seq,
+            kind: kind.to_string(),
+            fingerprint: fingerprint.to_string(),
+            status: CommandStatus::Pending,
+            result: None,
+        };
+        self.next_seq += 1;
+        self.entries.push(rec.clone());
+        CommandDecision::Execute(rec)
+    }
+
+    /// Complete an accepted command with its final result. Returns false if unknown.
+    pub fn complete(&mut self, command_id: &str, result: Value) -> bool {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.command_id == command_id) {
+            e.status = CommandStatus::Done;
+            e.result = Some(result);
+            true
+        } else { false }
+    }
+
+    /// Drop the oldest completed entries to stay within the configured limit.
+    pub fn prune_completed(&mut self) {
+        while self.entries.len() > self.max_entries {
+            if let Some(pos) = self.entries.iter().position(|e| e.status == CommandStatus::Done) {
+                self.entries.remove(pos);
+            } else { break; }
+        }
     }
 }
 
@@ -317,48 +541,99 @@ pub fn self_test_report() -> Value {
     let mut passed = Vec::new();
     let mut failed = Vec::new();
     let check = |name: &str, cond: bool, passed: &mut Vec<String>, failed: &mut Vec<String>| { if cond { passed.push(name.into()); } else { failed.push(name.into()); } };
+    let verified = |conf: f64, obs: PauseObservation, frame: Option<&str>| PauseFact {
+        observation: obs, confidence: conf, frame_id: frame.map(String::from), calibration: "battle-calibration.v1".into(),
+    };
+
     // 1. advance returns to paused only after confirmed pause
-    let mut s = ControlSession::new(true);
+    let fact = verified(0.95, PauseObservation::Paused, Some("f1"));
+    let mut s = ControlSession::from_verified_pause(&fact, 0.8, false).unwrap();
     let r = s.apply(Trigger::Advance { budget_ms: 1500 });
     check("advance enters Advancing", matches!(r, Ok(BattleState::Advancing)), &mut passed, &mut failed);
     check("advance alone does not claim paused", s.state() == BattleState::Advancing && !s.pause_verified(), &mut passed, &mut failed);
     let rep = s.finish_advance(Some(1460), 1700).unwrap();
     check("advance report overshoot computed", rep.overshoot_ms == Some(-40) && rep.wall_ms == 1700, &mut passed, &mut failed);
+    check("budget exhausted enters Pausing", s.apply(Trigger::BudgetExhausted).unwrap() == BattleState::Pausing, &mut passed, &mut failed);
     let st = s.confirm_pause().unwrap();
     check("explicit pause confirmation returns to Paused", st == BattleState::Paused && s.state() == BattleState::Paused, &mut passed, &mut failed);
     check("advance report reflects pause verification", s.last_advance.as_ref().map(|r| r.pause_verified) == Some(true), &mut passed, &mut failed);
-    // 2. take control pauses first and blocks input before confirmation
-    let mut s = ControlSession::new(true);
+
+    // 2. no constructor-assumed pause: attach starts unverified; running/unknown facts are rejected
+    let mut a = ControlSession::attaching(false);
+    check("attaching session cannot advance", a.apply(Trigger::Advance { budget_ms: 500 }).is_err(), &mut passed, &mut failed);
+    check("attaching session starts unverified", a.state() == BattleState::Attaching && !a.pause_verified(), &mut passed, &mut failed);
+    check("running frame cannot create Paused session", ControlSession::from_verified_pause(&verified(0.99, PauseObservation::Running, Some("f")), 0.8, false).is_err(), &mut passed, &mut failed);
+    check("unknown frame cannot create Paused session", ControlSession::from_verified_pause(&verified(0.99, PauseObservation::Unknown, Some("f")), 0.8, false).is_err(), &mut passed, &mut failed);
+    check("low confidence pause cannot create Paused session", ControlSession::from_verified_pause(&verified(0.4, PauseObservation::Paused, Some("f")), 0.8, false).is_err(), &mut passed, &mut failed);
+    check("frameless pause cannot create Paused session", ControlSession::from_verified_pause(&verified(0.99, PauseObservation::Paused, None), 0.8, false).is_err(), &mut passed, &mut failed);
+    check("attaching + verified pause becomes Paused", a.apply(Trigger::PauseVerified).unwrap() == BattleState::Paused && a.pause_verified(), &mut passed, &mut failed);
+
+    // 3. manual action while paused is queued only and needs a budget
+    let mut s = ControlSession::from_verified_pause(&fact, 0.8, false).unwrap();
+    let st = s.apply(Trigger::ManualAction).unwrap();
+    check("manual action while paused is queued and does not advance", st == BattleState::Paused && s.queued_actions == 1 && s.state() == BattleState::Paused, &mut passed, &mut failed);
+    check("manual action queue does not claim advancing", s.advance_budget_ms.is_none() && s.last_advance.is_none(), &mut passed, &mut failed);
+    s.apply(Trigger::Advance { budget_ms: 800 }).unwrap();
+    check("advance consumes queued action into the window", s.actions_in_advance == 1 && s.state() == BattleState::Advancing, &mut passed, &mut failed);
+    check("advance without budget cannot execute queued action", ControlSession::from_verified_pause(&fact, 0.8, false).unwrap().apply(Trigger::Advance { budget_ms: 0 }).is_err(), &mut passed, &mut failed);
+
+    // 4. take control pauses first and blocks input before confirmation
+    let mut s = ControlSession::attaching(true);
     s.apply(Trigger::AutoStart).unwrap();
     check("take control enters Pausing", s.apply(Trigger::TakeControl).unwrap() == BattleState::Pausing, &mut passed, &mut failed);
     check("advance rejected while pause unconfirmed", s.apply(Trigger::Advance { budget_ms: 500 }).is_err(), &mut passed, &mut failed);
     check("pause verified returns Paused", s.apply(Trigger::PauseVerified).unwrap() == BattleState::Paused, &mut passed, &mut failed);
-    // 3. unconfirmed pause stops input and reports
-    let mut s = ControlSession::new(true);
-    s.apply(Trigger::AutoStart).unwrap();
-    s.apply(Trigger::TakeControl).unwrap();
+
+    // 5. unconfirmed pause stops input and reports
+    let mut s = ControlSession::attaching(false);
+    s.apply(Trigger::PauseRequested).unwrap();
     s.apply(Trigger::PauseFailed).unwrap();
     check("pause failure yields PauseUnconfirmed", s.state() == BattleState::PauseUnconfirmed, &mut passed, &mut failed);
     check("no advance from PauseUnconfirmed", s.apply(Trigger::Advance { budget_ms: 500 }).is_err(), &mut passed, &mut failed);
-    // 4. modifying plan while paused only bumps version
-    let mut s = ControlSession::new(false);
+    check("no manual action from PauseUnconfirmed", s.apply(Trigger::ManualAction).is_err(), &mut passed, &mut failed);
+    check("pause failure never sets pause_verified", !s.pause_verified(), &mut passed, &mut failed);
+
+    // 6. modifying plan while paused only bumps version
+    let mut s = ControlSession::from_verified_pause(&fact, 0.8, false).unwrap();
     let v0 = s.plan_version();
     s.apply(Trigger::ModifyPlan).unwrap();
     check("plan modification bumps version without running", s.plan_version() == v0 + 1 && s.state() == BattleState::Paused, &mut passed, &mut failed);
-    // 5. rule failure pauses then surfaces NeedsAttention, never auto-resumes
-    let mut s = ControlSession::new(true);
-    s.apply(Trigger::AutoStart).unwrap();
+
+    // 7. rule failure pauses then surfaces NeedsAttention, never auto-resumes
+    let mut s = ControlSession::from_verified_pause(&fact, 0.8, false).unwrap();
+    s.apply(Trigger::Advance { budget_ms: 500 }).unwrap();
     s.apply(Trigger::RuleFailed).unwrap();
     check("rule failure enters Pausing", s.state() == BattleState::Pausing, &mut passed, &mut failed);
     s.apply(Trigger::PauseVerified).unwrap();
     check("rule failure surfaces needs_attention after confirmed pause", s.state() == BattleState::NeedsAttention && s.needs_attention, &mut passed, &mut failed);
-    check("ack without resume remains in NeedsAttention", s.apply(Trigger::Acknowledge { resume_auto: false }).unwrap() == BattleState::NeedsAttention, &mut passed, &mut failed);
-    // 6. zero budget rejected
-    let mut s = ControlSession::new(false);
+    s.apply(Trigger::PauseFailed).unwrap();
+    check("a failed re-pause moves NeedsAttention to PauseUnconfirmed", s.state() == BattleState::PauseUnconfirmed && !s.pause_verified(), &mut passed, &mut failed);
+    check("ack without verified pause remains in NeedsAttention", s.apply(Trigger::Acknowledge { resume_auto: false }).unwrap() == BattleState::NeedsAttention, &mut passed, &mut failed);
+    check("manual acknowledge needs a new verified pause", s.apply(Trigger::Acknowledge { resume_auto: false }).unwrap() == BattleState::NeedsAttention, &mut passed, &mut failed);
+    s.apply(Trigger::PauseVerified).unwrap();
+    check("acknowledge after verified pause returns to Paused", s.apply(Trigger::Acknowledge { resume_auto: false }).unwrap() == BattleState::Paused && !s.needs_attention, &mut passed, &mut failed);
+
+    // 8. zero budget rejected, auto start disallowed unless policy allowed
+    let mut s = ControlSession::from_verified_pause(&fact, 0.8, false).unwrap();
     check("zero advance budget rejected", s.apply(Trigger::Advance { budget_ms: 0 }).is_err(), &mut passed, &mut failed);
-    // 7. auto start disallowed unless policy allowed
-    let mut s = ControlSession::new(false);
     check("auto start rejected without policy", s.apply(Trigger::AutoStart).is_err(), &mut passed, &mut failed);
+
+    // 9. end is terminal
+    let mut s = ControlSession::attaching(false);
+    s.apply(Trigger::End).unwrap();
+    check("ended session rejects further control", s.state() == BattleState::Ended && s.apply(Trigger::Advance { budget_ms: 100 }).is_err(), &mut passed, &mut failed);
+
+    // 10. command gate idempotency
+    let mut g = CommandGate::new(8);
+    let first = g.begin("c1", "advance", "fp1");
+    check("first command accepted", matches!(first, CommandDecision::Execute(ref r) if r.seq == 1), &mut passed, &mut failed);
+    check("same command while pending is in-flight, not executed again", matches!(g.begin("c1", "advance", "fp1"), CommandDecision::InFlight(_)), &mut passed, &mut failed);
+    check("different command while pending is busy", matches!(g.begin("c2", "advance", "fp2"), CommandDecision::Busy(_)), &mut passed, &mut failed);
+    g.complete("c1", json!({"ok": true}));
+    check("completed command replays stored result", matches!(g.begin("c1", "advance", "fp1"), CommandDecision::Replay(r) if r.result == Some(json!({"ok": true}))), &mut passed, &mut failed);
+    check("same id different payload conflicts", matches!(g.begin("c1", "advance", "fp-other"), CommandDecision::Conflict(_)), &mut passed, &mut failed);
+    check("next command gets next sequence", matches!(g.begin("c3", "pause", "fp3"), CommandDecision::Execute(r) if r.seq == 2), &mut passed, &mut failed);
+
     json!({ "ok": failed.is_empty(), "passed": passed, "failed": failed })
 }
 
@@ -375,6 +650,10 @@ mod tests {
               "do": { "type": "retreat", "operator": "桃金娘" }, "on_fail": "pause" }
         ]
     }) }
+
+    fn verified_pause() -> PauseFact {
+        PauseFact { observation: PauseObservation::Paused, confidence: 0.95, frame_id: Some("f-1".into()), calibration: "battle-calibration.v1".into() }
+    }
 
     #[test]
     fn accepts_design_example() {
@@ -424,5 +703,74 @@ mod tests {
     fn state_machine_self_test_passes() {
         let r = self_test_report();
         assert_eq!(r["ok"], json!(true), "{}", r);
+    }
+
+    #[test]
+    fn manual_action_cannot_bypass_advance_budget() {
+        let mut s = ControlSession::from_verified_pause(&verified_pause(), 0.8, false).unwrap();
+        let st = s.apply(Trigger::ManualAction).unwrap();
+        assert_eq!(st, BattleState::Paused);
+        assert_eq!(s.queued_actions, 1);
+        assert!(s.advance_budget_ms.is_none());
+        let st2 = s.apply(Trigger::Advance { budget_ms: 1000 }).unwrap();
+        assert_eq!(st2, BattleState::Advancing);
+        assert_eq!(s.actions_in_advance, 1);
+        assert_eq!(s.advance_budget_ms, Some(1000));
+    }
+
+    #[test]
+    fn pause_is_never_assumed_by_constructor() {
+        assert_eq!(ControlSession::attaching(false).state(), BattleState::Attaching);
+        assert!(!ControlSession::attaching(false).pause_verified());
+        assert!(ControlSession::from_verified_pause(&PauseFact { observation: PauseObservation::Running, confidence: 1.0, frame_id: Some("f".into()), calibration: "x".into() }, 0.5, false).is_err());
+        assert!(ControlSession::from_verified_pause(&PauseFact { observation: PauseObservation::Paused, confidence: 1.0, frame_id: None, calibration: "x".into() }, 0.5, false).is_err());
+        assert!(ControlSession::from_verified_pause(&verified_pause(), 0.99, false).is_err());
+    }
+
+    #[test]
+    fn advance_requires_pause_confirmation_and_budget_after_pause() {
+        let mut s = ControlSession::attaching(false);
+        assert!(s.apply(Trigger::Advance { budget_ms: 1000 }).is_err());
+        s.apply(Trigger::PauseRequested).unwrap();
+        assert!(s.apply(Trigger::Advance { budget_ms: 1000 }).is_err());
+        s.apply(Trigger::PauseFailed).unwrap();
+        assert_eq!(s.state(), BattleState::PauseUnconfirmed);
+        assert!(s.apply(Trigger::ManualAction).is_err());
+        assert!(s.apply(Trigger::Advance { budget_ms: 1000 }).is_err());
+        assert_eq!(s.apply(Trigger::PauseVerified).unwrap(), BattleState::Paused);
+        assert!(s.pause_verified());
+        assert_eq!(s.apply(Trigger::Advance { budget_ms: 1000 }).unwrap(), BattleState::Advancing);
+        assert_eq!(s.apply(Trigger::PauseRequested).unwrap(), BattleState::Pausing);
+        assert!(s.apply(Trigger::Advance { budget_ms: 10 }).is_err());
+    }
+
+    #[test]
+    fn early_pause_and_budget_exhaustion_both_require_verification() {
+        for stop in [Trigger::PauseRequested, Trigger::BudgetExhausted, Trigger::Overshoot] {
+            let mut s = ControlSession::from_verified_pause(&verified_pause(), 0.8, false).unwrap();
+            s.apply(Trigger::Advance { budget_ms: 2000 }).unwrap();
+            assert_eq!(s.apply(stop).unwrap(), BattleState::Pausing);
+            assert!(!s.pause_verified());
+            assert!(s.apply(Trigger::Advance { budget_ms: 50 }).is_err());
+            assert_eq!(s.apply(Trigger::PauseVerified).unwrap(), BattleState::Paused);
+            assert!(s.pause_verified());
+        }
+    }
+
+    #[test]
+    fn command_gate_is_idempotent_and_serial() {
+        let mut g = CommandGate::new(16);
+        let d = g.begin("cmd-1", "advance", "fp-1");
+        assert!(matches!(d, CommandDecision::Execute(r) if r.seq == 1));
+        assert!(matches!(g.begin("cmd-1", "advance", "fp-1"), CommandDecision::InFlight(_)));
+        assert!(matches!(g.begin("cmd-2", "deploy", "fp-2"), CommandDecision::Busy(_)));
+        g.complete("cmd-1", json!({"advance": 1}));
+        match g.begin("cmd-1", "advance", "fp-1") {
+            CommandDecision::Replay(r) => { assert_eq!(r.seq, 1); assert_eq!(r.result, Some(json!({"advance": 1}))); }
+            other => panic!("expected replay, got {other:?}"),
+        }
+        assert!(matches!(g.begin("cmd-1", "advance", "fp-changed"), CommandDecision::Conflict(_)));
+        assert!(matches!(g.begin("cmd-1", "pause", "fp-1"), CommandDecision::Conflict(_)));
+        assert!(matches!(g.begin("cmd-3", "pause", "fp-3"), CommandDecision::Execute(r) if r.seq == 2));
     }
 }

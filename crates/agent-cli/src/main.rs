@@ -63,6 +63,49 @@ enum Command {
     ValidatePlan { file: PathBuf },
     /// 离线校验 battle-plan.v1 JSON 与试运行状态机（不连接设备，P2 实验）
     ValidateBattlePlan { file: PathBuf },
+    /// 手动战斗控制（P2）：接管、快照、显式推进、暂停、语义动作与结束
+    Battle(BattleArgs),
+}
+
+#[derive(Args, Debug)]
+struct BattleArgs {
+    #[command(subcommand)]
+    cmd: BattleCmd,
+}
+
+#[derive(Subcommand, Debug)]
+enum BattleCmd {
+    /// 接管当前战斗（运行中会先请求暂停，只有画面确认暂停后才返回 paused）
+    Attach,
+    /// 查询会话状态（省略 id 时取最近的活动会话）
+    Status { id: Option<String> },
+    /// 取得快照；默认新鲜帧，--cached 只读缓存
+    Snapshot { id: Option<String>, #[arg(long)] cached: bool },
+    /// 显式推进一个时间预算，结束自动暂停后返回
+    Advance {
+        id: Option<String>,
+        #[arg(long)] budget_ms: u64,
+        #[arg(long)] command_id: String,
+    },
+    /// 提前暂停（幂等；无 command_id 也可）
+    Pause { id: Option<String> },
+    /// 提交语义动作 deploy（暂停中只排队，返回 ADVANCE_REQUIRED）
+    Deploy {
+        id: Option<String>,
+        #[arg(long)] operator: String,
+        /// 地图格子 x,y
+        #[arg(long)] tile: String,
+        #[arg(long)] direction: String,
+        #[arg(long)] command_id: String,
+    },
+    /// 显式确认 needs_attention/pause_unconfirmed（需要画面确认暂停）
+    Ack { id: Option<String> },
+    /// 结束会话并释放设备
+    End { id: Option<String> },
+    /// 事件列表
+    Events { id: Option<String>, #[arg(long, default_value_t = 0)] after_seq: u64 },
+    /// 列出战斗会话
+    List,
 }
 
 #[derive(Args, Debug)]
@@ -417,6 +460,95 @@ fn dispatch(cli: &Cli, home: &std::path::Path) -> Result<Value, ErrorBody> {
             let report = battle_runtime::validate_plan(&plan);
             let sim = battle_runtime::self_test_report();
             Ok(json!({ "validation": report, "state_machine_self_test": sim }))
+        }
+        Command::Battle(a) => battle_command(&c(home)?, &a.cmd),
+    }
+}
+
+fn battle_id(c: &AgentClient, id: Option<&str>) -> Result<String, ErrorBody> {
+    if let Some(id) = id { return Ok(id.to_string()); }
+    let env = c.get("/v1/battles", Scope::Read)?;
+    if !env.ok { return Err(env.error.unwrap_or_else(|| ErrorBody::new(codes::INTERNAL_ERROR, "battles 列表失败"))); }
+    let items = env.data.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    if let Some(active) = items.iter().find(|v| v.get("active").and_then(|x| x.as_bool()).unwrap_or(false)) {
+        if let Some(id) = active.get("battle_id").and_then(|v| v.as_str()) { return Ok(id.to_string()); }
+    }
+    if let Some(first) = items.first() {
+        if let Some(id) = first.get("battle_id").and_then(|v| v.as_str()) { return Ok(id.to_string()); }
+    }
+    Err(ErrorBody::new(codes::NOT_FOUND, "没有战斗会话；先运行 maa-agent battle attach").hint("先人工进入一场战斗，再运行 maa-agent battle attach"))
+}
+
+fn battle_command(c: &AgentClient, cmd: &BattleCmd) -> Result<Value, ErrorBody> {
+    let mut c = c.clone();
+    match cmd {
+        BattleCmd::List => {
+            let env = c.get("/v1/battles", Scope::Read)?;
+            if !env.ok { return Err(env.error.unwrap_or_else(|| ErrorBody::new(codes::INTERNAL_ERROR, "battles 列表失败"))); }
+            Ok(env.data)
+        }
+        BattleCmd::Attach => {
+            c.timeout = Duration::from_secs(120);
+            let env = c.post("/v1/battles", Scope::Execute, Some(&json!({})))?;
+            if !env.ok { return Err(env.error.unwrap_or_else(|| ErrorBody::new(codes::INTERNAL_ERROR, "接管失败"))); }
+            Ok(env.data)
+        }
+        BattleCmd::Status { id } => {
+            let id = battle_id(&c, id.as_deref())?;
+            let env = c.get(&format!("/v1/battles/{id}"), Scope::Read)?;
+            if !env.ok { return Err(env.error.unwrap_or_else(|| ErrorBody::new(codes::INTERNAL_ERROR, "battle status 失败"))); }
+            Ok(env.data)
+        }
+        BattleCmd::Snapshot { id, cached } => {
+            let id = battle_id(&c, id.as_deref())?;
+            c.timeout = Duration::from_secs(60);
+            let env = c.post(&format!("/v1/battles/{id}/snapshot"), Scope::Execute, Some(&json!({ "fresh": !*cached })))?;
+            if !env.ok { return Err(env.error.unwrap_or_else(|| ErrorBody::new(codes::INTERNAL_ERROR, "snapshot 失败"))); }
+            Ok(env.data)
+        }
+        BattleCmd::Advance { id, budget_ms, command_id } => {
+            let id = battle_id(&c, id.as_deref())?;
+            c.timeout = Duration::from_millis(budget_ms.saturating_add(120_000));
+            let env = c.post(&format!("/v1/battles/{id}/advance"), Scope::Execute, Some(&json!({ "budget_ms": budget_ms, "command_id": command_id })))?;
+            if !env.ok { return Err(env.error.unwrap_or_else(|| ErrorBody::new(codes::INTERNAL_ERROR, "advance 失败"))); }
+            Ok(env.data)
+        }
+        BattleCmd::Pause { id } => {
+            let id = battle_id(&c, id.as_deref())?;
+            c.timeout = Duration::from_secs(60);
+            let env = c.post(&format!("/v1/battles/{id}/pause"), Scope::Execute, Some(&json!({})))?;
+            if !env.ok { return Err(env.error.unwrap_or_else(|| ErrorBody::new(codes::INTERNAL_ERROR, "pause 失败"))); }
+            Ok(env.data)
+        }
+        BattleCmd::Deploy { id, operator, tile, direction, command_id } => {
+            let id = battle_id(&c, id.as_deref())?;
+            let parts: Vec<i64> = tile.split(',').filter_map(|s| s.trim().parse::<i64>().ok()).collect();
+            if parts.len() != 2 { return Err(ErrorBody::new(codes::INVALID_PARAMS, "--tile 需要 x,y 两个整数地图格坐标")); }
+            let env = c.post(&format!("/v1/battles/{id}/actions"), Scope::Execute, Some(&json!({
+                "type": "deploy", "operator": operator, "tile": [parts[0], parts[1]], "direction": direction, "command_id": command_id
+            })))?;
+            if !env.ok { return Err(env.error.unwrap_or_else(|| ErrorBody::new(codes::INTERNAL_ERROR, "actions 失败"))); }
+            Ok(env.data)
+        }
+        BattleCmd::Ack { id } => {
+            let id = battle_id(&c, id.as_deref())?;
+            c.timeout = Duration::from_secs(60);
+            let env = c.post(&format!("/v1/battles/{id}/acknowledge"), Scope::Execute, Some(&json!({})))?;
+            if !env.ok { return Err(env.error.unwrap_or_else(|| ErrorBody::new(codes::INTERNAL_ERROR, "acknowledge 失败"))); }
+            Ok(env.data)
+        }
+        BattleCmd::End { id } => {
+            let id = battle_id(&c, id.as_deref())?;
+            c.timeout = Duration::from_secs(60);
+            let env = c.post(&format!("/v1/battles/{id}/end"), Scope::Execute, Some(&json!({})))?;
+            if !env.ok { return Err(env.error.unwrap_or_else(|| ErrorBody::new(codes::INTERNAL_ERROR, "end 失败"))); }
+            Ok(env.data)
+        }
+        BattleCmd::Events { id, after_seq } => {
+            let id = battle_id(&c, id.as_deref())?;
+            let env = c.get(&format!("/v1/battles/{id}/events?after_seq={after_seq}"), Scope::Read)?;
+            if !env.ok { return Err(env.error.unwrap_or_else(|| ErrorBody::new(codes::INTERNAL_ERROR, "battle events 失败"))); }
+            Ok(env.data)
         }
     }
 }
