@@ -1,0 +1,6 @@
+target/
+maa-home/
+maa-home-live/
+live-bin/
+.maa-home/
+*.log

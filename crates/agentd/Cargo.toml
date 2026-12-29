@@ -1,0 +1,21 @@
+[package]
+name = "agentd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "maa-agentd"
+path = "src/main.rs"
+
+[dependencies]
+agent-protocol.workspace = true
+agent-domain.workspace = true
+agent-knowledge.workspace = true
+core-adapter.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+regex.workspace = true
+chrono.workspace = true
+uuid.workspace = true

@@ -1,0 +1,38 @@
+{
+ "code": "TR-11",
+ "name": "战术阻滞",
+ "stageId": "tr_11",
+ "levelId": "obt/training/level_training_11",
+ "width": 2,
+ "height": 1,
+ "view": [
+  [
+   0,
+   0,
+   0
+  ],
+  [
+   0,
+   0,
+   0
+  ]
+ ],
+ "tiles": [
+  [
+   {
+    "buildableType": 1,
+    "heightType": 0,
+    "isStart": true,
+    "isEnd": false,
+    "tileKey": "tile_start"
+   },
+   {
+    "buildableType": 0,
+    "heightType": 0,
+    "isStart": false,
+    "isEnd": true,
+    "tileKey": "tile_end"
+   }
+  ]
+ ]
+}

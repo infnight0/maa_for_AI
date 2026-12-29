@@ -1,0 +1,19 @@
+[package]
+name = "test-core-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "mock-core-host"
+path = "src/main.rs"
+
+[[bin]]
+name = "fake-mumu-manager"
+path = "src/bin/fake_mumu_manager.rs"
+
+[dependencies]
+agent-protocol.workspace = true
+core-adapter.workspace = true
+serde_json.workspace = true

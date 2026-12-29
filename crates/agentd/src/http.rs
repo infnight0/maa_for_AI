@@ -1,0 +1,380 @@
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use agent_domain::{fingerprint, workflow_mcp_tool};
+use agent_protocol::config::AuthConfig;
+use agent_protocol::envelope::Envelope;
+use agent_protocol::error::{codes, ErrorBody};
+use agent_protocol::types::*;
+use agent_protocol::util::{new_id, now_rfc3339};
+use serde_json::{json, Value};
+
+use crate::engine::Daemon;
+use crate::store::InsertOutcome;
+
+pub struct HttpRequest {
+    pub method: String,
+    pub path: String,
+    pub query: HashMap<String, String>,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+pub struct HttpResponse {
+    pub status: u16,
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    fn json(envelope: Envelope) -> Self {
+        let status = match envelope.error.as_ref().map(|e| e.code.as_str()) {
+            Some(codes::INVALID_PARAMS) | Some(codes::COPILOT_PLAN_INVALID) => 400,
+            Some(codes::UNAUTHORIZED) => 401,
+            Some(codes::FORBIDDEN) | Some(codes::POLICY_DENIED) => 403,
+            Some(codes::NOT_FOUND) => 404,
+            Some(codes::IDEMPOTENCY_CONFLICT) | Some(codes::JOB_BUSY) | Some(codes::NOT_CANCELLABLE) => 409,
+            _ => 200,
+        };
+        Self { status, content_type: "application/json; charset=utf-8".into(), body: serde_json::to_vec(&envelope).unwrap_or_default() }
+    }
+    fn ok(data: Value) -> Self { Self::json(Envelope::ok(data)) }
+    fn err(e: ErrorBody) -> Self { Self::json(Envelope::err(e)) }
+}
+
+fn status_text(code: u16) -> &'static str {
+    match code { 200 => "OK", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict", 413 => "Payload Too Large", 500 => "Internal Server Error", _ => "OK" }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => { out.push(b' '); i += 1; }
+            b'%' if i + 2 < bytes.len() => {
+                let h = |b: u8| -> Option<u8> { match b { b'0'..=b'9' => Some(b - b'0'), b'a'..=b'f' => Some(b - b'a' + 10), b'A'..=b'F' => Some(b - b'A' + 10), _ => None } };
+                match (h(bytes[i + 1]), h(bytes[i + 2])) { (Some(a), Some(b)) => { out.push(a * 16 + b); i += 3; }, _ => { out.push(bytes[i]); i += 1; } }
+            }
+            b => { out.push(b); i += 1; }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+pub fn parse_query(q: &str) -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    for part in q.split('&') {
+        if part.is_empty() { continue; }
+        let (k, v) = part.split_once('=').unwrap_or((part, ""));
+        m.insert(percent_decode(k), percent_decode(v));
+    }
+    m
+}
+
+fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let header_end;
+    loop {
+        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") { header_end = pos; break; }
+        if buf.len() > 64 * 1024 { return None; }
+        let n = stream.read(&mut tmp).ok()?;
+        if n == 0 { return None; }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let first = lines.next()?;
+    let mut parts = first.split_whitespace();
+    let method = parts.next()?.to_string();
+    let target = parts.next()?.to_string();
+    let (path, query) = match target.split_once('?') { Some((p, q)) => (p.to_string(), parse_query(q)), None => (target.clone(), HashMap::new()) };
+    let mut headers = HashMap::new();
+    for l in lines {
+        if let Some((k, v)) = l.split_once(':') { headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string()); }
+    }
+    let cl: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    if cl > 16 * 1024 * 1024 { return None; }
+    let mut body = buf[header_end + 4..].to_vec();
+    while body.len() < cl {
+        let n = stream.read(&mut tmp).ok()?;
+        if n == 0 { break; }
+        body.extend_from_slice(&tmp[..n]);
+        if body.len() > 16 * 1024 * 1024 { return None; }
+    }
+    body.truncate(cl);
+    Some(HttpRequest { method, path, query, headers, body })
+}
+
+fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() { return None; }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn write_response(stream: &mut TcpStream, resp: &HttpResponse) {
+    let head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
+        resp.status, status_text(resp.status), resp.content_type, resp.body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(&resp.body);
+    let _ = stream.flush();
+}
+
+pub fn serve(daemon: Arc<Daemon>, listener: TcpListener, auth: AuthConfig) {
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { continue };
+        let d = daemon.clone();
+        let a = auth.clone();
+        std::thread::spawn(move || {
+            let Some(req) = read_request(&mut stream) else { return };
+            let resp = handle(&d, &a, &req);
+            write_response(&mut stream, &resp);
+        });
+    }
+}
+
+fn handle(daemon: &Arc<Daemon>, auth: &AuthConfig, req: &HttpRequest) -> HttpResponse {
+    if req.method == "GET" && req.path == "/v1/health" {
+        return HttpResponse::ok(json!({"ok": true}));
+    }
+    // Authentication and scope check (admin implies execute + read).
+    let token = match req.headers.get("authorization").and_then(|v| v.strip_prefix("Bearer ")).or_else(|| req.headers.get("x-maa-token").map(|s| s.as_str())) {
+        Some(t) => t,
+        None => return HttpResponse::err(ErrorBody::new(codes::UNAUTHORIZED, "缺少本机令牌").hint("请求头需要 Authorization: Bearer <token>；令牌位于 MAA_HOME/config/auth.json")),
+    };
+    let level: u8 = if token == auth.admin { 3 } else if token == auth.execute { 2 } else if token == auth.read { 1 } else { 0 };
+    if level == 0 { return HttpResponse::err(ErrorBody::new(codes::UNAUTHORIZED, "本机令牌无效")); }
+    let method = req.method.as_str();
+    let path = req.path.as_str();
+    let need = |min: u8| -> Option<HttpResponse> { if level < min { Some(HttpResponse::err(ErrorBody::new(codes::FORBIDDEN, "令牌作用域不足（需要 execute/admin 权限）"))) } else { None } };
+    let body_json: Value = if req.body.is_empty() { json!({}) } else { serde_json::from_slice(&req.body).unwrap_or(Value::Null) };
+    match (method, path) {
+        ("GET", "/v1/health") => HttpResponse::ok(json!({"ok": true})),
+        ("GET", "/v1/status") => HttpResponse::ok(build_status(daemon)),
+        ("GET", "/v1/capabilities") => HttpResponse::ok(build_capabilities(daemon)),
+        ("POST", "/v1/jobs") => {
+            if let Some(r) = need(2) { return r; }
+            if !body_json.is_object() { return HttpResponse::err(ErrorBody::new(codes::INVALID_PARAMS, "请求体必须是 JSON 对象")); }
+            let workflow = body_json.get("workflow").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let params = body_json.get("params").cloned().unwrap_or(json!({}));
+            let idem = body_json.get("idempotency_key").and_then(|v| v.as_str()).map(|s| s.to_string());
+            match create_job(daemon, &workflow, params, idem) { Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(e) }
+        }
+        ("POST", "/v1/observe") => {
+            if let Some(r) = need(2) { return r; }
+            let params = if body_json.is_null() { json!({}) } else { body_json.clone() };
+            match create_job(daemon, "observe", params, None) { Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(e) }
+        }
+        ("GET", "/v1/jobs") => {
+            let status = req.query.get("status").map(|s| s.as_str());
+            let workflow = req.query.get("workflow").map(|s| s.as_str());
+            let limit = req.query.get("limit").and_then(|v| v.parse().ok()).unwrap_or(30);
+            let before = req.query.get("cursor").map(|s| s.as_str());
+            match daemon.store.list_jobs(status, workflow, limit, before) {
+                Ok((items, next)) => HttpResponse::ok(json!({"items": items, "next_cursor": next})),
+                Err(e) => HttpResponse::err(e),
+            }
+        }
+        ("GET", p) if p.starts_with("/v1/jobs/") && p.ends_with("/events") => {
+            let id = p.trim_start_matches("/v1/jobs/").trim_end_matches("/events").trim_end_matches('/');
+            match daemon.store.events(id) { Ok(ev) => HttpResponse::ok(json!({ "job_id": id, "events": ev })), Err(e) => HttpResponse::err(e) }
+        }
+        ("GET", p) if p.starts_with("/v1/jobs/") => {
+            let id = p.trim_start_matches("/v1/jobs/").trim_end_matches('/');
+            match daemon.store.get_job(id) {
+                Ok(Some(j)) => HttpResponse::ok(serde_json::to_value(j).unwrap_or(Value::Null)),
+                Ok(None) => HttpResponse::err(ErrorBody::new(codes::NOT_FOUND, format!("任务 {id} 不存在"))),
+                Err(e) => HttpResponse::err(e),
+            }
+        }
+        ("POST", p) if p.starts_with("/v1/jobs/") && p.ends_with("/cancel") => {
+            if let Some(r) = need(2) { return r; }
+            let id = p.trim_start_matches("/v1/jobs/").trim_end_matches("/cancel").trim_end_matches('/');
+            match daemon.store.cancel(id) {
+                Ok(j) => { daemon.event(id, "cancel_requested", &json!({})); daemon.notify_worker(); HttpResponse::ok(serde_json::to_value(j).unwrap_or(Value::Null)) }
+                Err(e) => HttpResponse::err(e),
+            }
+        }
+        ("GET", "/v1/info") => {
+            let kind = req.query.get("kind").map(|s| s.as_str()).unwrap_or("stage");
+            let query = req.query.get("query").map(|s| s.as_str()).unwrap_or("");
+            let detail = req.query.get("detail").map(|s| s.as_str()).unwrap_or("summary");
+            if query.is_empty() { return HttpResponse::err(ErrorBody::new(codes::INVALID_PARAMS, "info 需要 query 参数")); }
+            match daemon.knowledge.info(kind, query, detail) { Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(e) }
+        }
+        ("GET", "/v1/knowledge/status") => HttpResponse::ok(daemon.knowledge.status()),
+        ("GET", "/v1/device") => HttpResponse::ok(daemon.device_status()),
+        ("POST", "/v1/device/start") => {
+            if let Some(r) = need(3) { return r; }
+            match daemon.device_start() { Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(e) }
+        }
+        ("POST", "/v1/backends/reset") => {
+            if let Some(r) = need(3) { return r; }
+            daemon.reset_backend_failures();
+            HttpResponse::ok(json!({ "reset": true, "note": "已清除失败后端记录并关闭当前 core-host；下一个设备任务会重新按配置选择后端" }))
+        }
+        ("POST", "/v1/device/stop") => {
+            if let Some(r) = need(3) { return r; }
+            match daemon.device_stop() { Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(e) }
+        }
+        ("GET", "/v1/facts") => {
+            match daemon.store.facts() {
+                Ok(facts) => HttpResponse::ok(json!({ "facts": facts, "generated_at": now_rfc3339() })),
+                Err(e) => HttpResponse::err(e),
+            }
+        }
+        ("GET", "/v1/roster") => {
+            let rarity = req.query.get("rarity").and_then(|v| v.parse().ok());
+            let elite = req.query.get("elite").and_then(|v| v.parse().ok());
+            let min_level = req.query.get("min_level").and_then(|v| v.parse().ok());
+            let name = req.query.get("name").map(|s| s.as_str());
+            let limit = req.query.get("limit").and_then(|v| v.parse().ok()).unwrap_or(30usize);
+            let offset = req.query.get("cursor").and_then(|v| v.parse().ok()).unwrap_or(0usize);
+            match daemon.store.roster_query(rarity, elite, min_level, name, limit, offset) {
+                Ok((items, total)) => {
+                    let next = if offset + items.len() < total { Some((offset + items.len()).to_string()) } else { None };
+                    HttpResponse::ok(json!({
+                        "observed_at": daemon.store.roster_meta("observed_at"),
+                        "source": "OperBox",
+                        "total": total,
+                        "items": items,
+                        "next_cursor": next,
+                        "meta": daemon.store.roster_meta("meta"),
+                    }))
+                }
+                Err(e) => HttpResponse::err(e),
+            }
+        }
+        ("POST", "/v1/roster/refresh") => {
+            if let Some(r) = need(2) { return r; }
+            match create_job(daemon, "roster", json!({}), None) { Ok(v) => HttpResponse::ok(v), Err(e) => HttpResponse::err(e) }
+        }
+        ("GET", p) if p.starts_with("/v1/artifacts/") => {
+            let id = p.trim_start_matches("/v1/artifacts/").trim_end_matches('/');
+            match daemon.store.artifact_path(id) {
+                Ok(Some((mime, path))) => match std::fs::read(&path) {
+                    Ok(bytes) => HttpResponse { status: 200, content_type: mime, body: bytes },
+                    Err(e) => HttpResponse::err(ErrorBody::new(codes::NOT_FOUND, format!("Artifact 文件不可读: {e}"))),
+                },
+                Ok(None) => HttpResponse::err(ErrorBody::new(codes::NOT_FOUND, format!("Artifact {id} 不存在"))),
+                Err(e) => HttpResponse::err(e),
+            }
+        }
+        ("POST", "/v1/shutdown") => {
+            if let Some(r) = need(3) { return r; }
+            daemon.shutdown.store(true, Ordering::SeqCst);
+            daemon.event("daemon", "shutdown_requested", &json!({}));
+            let d = daemon.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                // Gracefully stop core-host (destroy Assistant, exit process) before the daemon exits,
+                // so no orphaned MaaCore instance keeps an ADB/device connection.
+                d.reset_core(None, false);
+                std::thread::sleep(Duration::from_millis(200));
+                std::process::exit(0);
+            });
+            HttpResponse::ok(json!({ "shutting_down": true }))
+        }
+        _ => HttpResponse::err(ErrorBody::new(codes::NOT_FOUND, format!("未知接口 {method} {path}"))),
+    }
+}
+
+fn create_job(daemon: &Daemon, workflow: &str, params: Value, idem_key: Option<String>) -> Result<Value, ErrorBody> {
+    if workflow.is_empty() { return Err(ErrorBody::new(codes::INVALID_PARAMS, "缺少 workflow")); }
+    daemon.registry.validate(workflow, &params, &daemon.config.policy)?;
+    let fp = fingerprint(workflow, &params);
+    if let Some(k) = &idem_key { if k.len() > 200 || k.trim().is_empty() { return Err(ErrorBody::new(codes::INVALID_PARAMS, "idempotency_key 必须是 1..200 字符的非空字符串")); } }
+    let job_id = new_id("j");
+    match daemon.store.insert_job(&job_id, workflow, &params, idem_key.as_deref(), &fp)? {
+        InsertOutcome::Created(view) => { daemon.notify_worker(); Ok(serde_json::to_value(view).unwrap_or(Value::Null)) }
+        InsertOutcome::Existing(view) => Ok(serde_json::to_value(view).unwrap_or(Value::Null)),
+        InsertOutcome::Conflict(view) => Err(ErrorBody::new(codes::IDEMPOTENCY_CONFLICT, "同一个 idempotency_key 已用于不同工作流或不同参数")
+            .hint("换一个 idempotency_key，或使用相同参数重试以取回原任务")
+            .details(json!({"existing_job_id": view.job_id, "existing_workflow": view.workflow, "existing_status": view.status.as_str()}))),
+    }
+}
+
+pub fn build_status(daemon: &Daemon) -> Value {
+    let info = daemon.core_info.lock().unwrap().clone();
+    let (queued, running) = daemon.store.counts().unwrap_or((0, 0));
+    let lease = daemon.lease.lock().unwrap().clone();
+    let lock = daemon.lock_file.as_ref();
+    let lock_present = lock.is_some();
+    let core_process = daemon.core.lock().unwrap().as_ref().map(|h| h.exec.is_alive()).unwrap_or(false);
+    let mut backend_failures: Vec<String> = daemon.backend_failures.lock().unwrap().iter().cloned().collect();
+    backend_failures.sort();
+    let ready = lock_present && daemon.knowledge.mismatch.is_none() && daemon.core_host_exe.is_some();
+    json!({
+        "daemon": "ok",
+        "pid": std::process::id(),
+        "home": daemon.home.to_string_lossy(),
+        "started_at": daemon.started_at,
+        "api_version": API_VERSION,
+        "adapter_version": ADAPTER_VERSION,
+        "ready": ready,
+        "workflows": daemon.registry.list().iter().map(|w| w.name.clone()).collect::<Vec<_>>(),
+        "knowledge": daemon.knowledge.status(),
+        "lock": {
+            "present": lock_present,
+            "created_at": lock.map(|l| l.created_at.clone()),
+            "adapter_version": lock.map(|l| l.adapter_version.clone()),
+            "core_version": lock.and_then(|l| l.core.version.clone()),
+            "resource_version": lock.map(|l| l.resource.version.clone()),
+            "source": lock.and_then(|l| l.source.clone()),
+        },
+        "core": {
+            "core_host_exe": daemon.core_host_exe.as_ref().map(|p| p.to_string_lossy().to_string()),
+            "process_alive": core_process,
+            "core_version": info.core_version,
+            "ocr_desired": info.ocr_desired,
+            "ocr_observed": info.ocr_observed,
+            "ocr_verified": info.ocr_verified,
+            "backend_fallback": info.backend_fallback,
+            "last_error": info.last_error,
+            "backend_failures": backend_failures,
+            "resources_loaded": info.resources_loaded,
+            "pid": info.pid,
+        },
+        "device": {
+            "address": daemon.config.device.address,
+            "adb_path": daemon.config.device.adb_path,
+            "config": daemon.config.device.config,
+            "client_type": daemon.config.client_type,
+            "connected": info.connected && core_process,
+            "lease": lease,
+        },
+        "queue": { "queued": queued, "running": running },
+        "policy": daemon.config.policy,
+        "ocr": { "language": daemon.config.ocr.language, "script": daemon.ocr_script.to_string_lossy() },
+    })
+}
+
+pub fn build_capabilities(daemon: &Daemon) -> Value {
+    let info = daemon.core_info.lock().unwrap().clone();
+    let manifest = CoreManifest::default_for(info.core_version.clone());
+    let tools: Vec<Value> = daemon.registry.list().iter().map(|w| json!({
+        "name": w.mcp_tool,
+        "workflow": w.name,
+        "tool": workflow_mcp_tool(&w.name),
+        "mutating": w.mutating,
+        "consumes_resources": w.consumes_resources,
+        "requires_device": w.requires_device,
+        "typical_duration_secs": w.typical_duration_secs,
+    })).collect();
+    json!({
+        "workflows": daemon.registry.list(),
+        "manifest": manifest,
+        "mcp_tools": tools,
+        "raw_actions": {"available": false, "reason": "原始点击默认不向模型开放（policy.allow_raw_actions=false）"},
+        "policy": daemon.config.policy,
+        "knowledge": daemon.knowledge.status(),
+    })
+}

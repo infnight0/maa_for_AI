@@ -1,0 +1,21 @@
+[package]
+name = "agent-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "maa-agent"
+path = "src/main.rs"
+
+[dependencies]
+agent-protocol.workspace = true
+agent-domain.workspace = true
+agent-knowledge.workspace = true
+agentd = { path = "../agentd" }
+core-adapter.workspace = true
+battle-runtime = { path = "../battle-runtime" }
+clap.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+serde.workspace = true

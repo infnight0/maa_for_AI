@@ -1,0 +1,68 @@
+{
+ "code": "AP-5",
+ "name": "精炼工厂保全",
+ "stageId": "wk_toxic_5",
+ "levelId": "obt/weekly/level_weekly_toxic_5",
+ "width": 3,
+ "height": 2,
+ "view": [
+  [
+   0,
+   0,
+   0
+  ],
+  [
+   0,
+   0,
+   0
+  ]
+ ],
+ "tiles": [
+  [
+   {
+    "buildableType": 0,
+    "heightType": 1,
+    "isStart": false,
+    "isEnd": false,
+    "tileKey": "tile_forbidden"
+   },
+   {
+    "buildableType": 1,
+    "heightType": 0,
+    "isStart": true,
+    "isEnd": false,
+    "tileKey": "tile_start"
+   },
+   {
+    "buildableType": 1,
+    "heightType": 0,
+    "isStart": false,
+    "isEnd": false,
+    "tileKey": "tile_road"
+   }
+  ],
+  [
+   {
+    "buildableType": 2,
+    "heightType": 1,
+    "isStart": false,
+    "isEnd": false,
+    "tileKey": "tile_wall"
+   },
+   {
+    "buildableType": 1,
+    "heightType": 0,
+    "isStart": false,
+    "isEnd": false,
+    "tileKey": "tile_road"
+   },
+   {
+    "buildableType": 0,
+    "heightType": 0,
+    "isStart": false,
+    "isEnd": true,
+    "tileKey": "tile_end"
+   }
+  ]
+ ]
+}

@@ -1,0 +1,24 @@
+[
+ {
+  "code": "AP-5",
+  "stageId": "wk_toxic_5",
+  "apCost": 30,
+  "dropInfos": [
+   {
+    "dropType": "NORMAL_DROP",
+    "itemId": "30012"
+   }
+  ]
+ },
+ {
+  "code": "1-7",
+  "stageId": "main_01-07",
+  "apCost": 6,
+  "dropInfos": [
+   {
+    "dropType": "NORMAL_DROP",
+    "itemId": "30011"
+   }
+  ]
+ }
+]

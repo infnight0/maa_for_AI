@@ -1,0 +1,17 @@
+{
+ "30011": {
+  "name": "源岩",
+  "rarity": 1,
+  "classifyType": "MATERIAL",
+  "description": "fixture"
+ },
+ "30012": {
+  "name": "固源岩",
+  "rarity": 1,
+  "classifyType": "MATERIAL",
+  "description": "fixture",
+  "usage": "fixture",
+  "icon": "30012.png",
+  "sortId": 100039
+ }
+}

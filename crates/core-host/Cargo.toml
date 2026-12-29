@@ -1,0 +1,18 @@
+[package]
+name = "core-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "maa-core-host"
+path = "src/main.rs"
+
+[dependencies]
+agent-protocol.workspace = true
+core-adapter.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libloading.workspace = true
+chrono.workspace = true
+uuid.workspace = true
